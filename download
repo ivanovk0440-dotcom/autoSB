@@ -1,0 +1,13 @@
+.git
+.env
+__pycache__
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+data/
+models/
+tmp/
+.venv/
+venv/

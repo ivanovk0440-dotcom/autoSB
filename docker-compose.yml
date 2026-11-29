@@ -1,0 +1,39 @@
+services:
+  subtitle-bot:
+    build: .
+    container_name: subtitle-bot
+    restart: unless-stopped
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Задайте переменную окружения BOT_TOKEN}
+      ADMIN_IDS: ${ADMIN_IDS:-}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      WHISPER_VAD_FILTER: ${WHISPER_VAD_FILTER:-true}
+      WHISPER_PRELOAD: ${WHISPER_PRELOAD:-false}
+      MAX_FREE_DURATION_SECONDS: ${MAX_FREE_DURATION_SECONDS:-60}
+      MAX_URL_DOWNLOAD_MB: ${MAX_URL_DOWNLOAD_MB:-250}
+      MAX_CONCURRENT_STT: ${MAX_CONCURRENT_STT:-1}
+      MAX_CONCURRENT_RENDERS: ${MAX_CONCURRENT_RENDERS:-2}
+      DB_PATH: ${DB_PATH:-/app/data/bot.db}
+      TEMP_DIR: ${TEMP_DIR:-/app/tmp}
+      WHISPER_MODELS_DIR: ${WHISPER_MODELS_DIR:-/app/models}
+      TELEGRAM_API_BASE_URL: ${TELEGRAM_API_BASE_URL:-}
+    volumes:
+      - bot_data:/app/data
+      - whisper_models:/app/models
+      - bot_tmp:/app/tmp
+    # Для запуска faster-whisper на NVIDIA GPU раскомментируйте блок ниже
+    # и передайте WHISPER_DEVICE=cuda WHISPER_COMPUTE_TYPE=float16:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+volumes:
+  bot_data:
+  whisper_models:
+  bot_tmp:
