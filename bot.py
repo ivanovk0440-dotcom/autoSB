@@ -27,9 +27,11 @@ import os
 import re
 import shutil
 import socket
+import sys
 import time
 import uuid
 import wave
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -56,15 +58,18 @@ from aiogram.types import (
     Message,
 )
 from dotenv import load_dotenv
-from faster_whisper import WhisperModel
 
 
 # =============================================================================
 # СЕКЦИЯ 1. КОНФИГ И КОНСТАНТЫ
 # =============================================================================
 
-# --- Имена ключевых переменных окружения ---
+# --- Имена ключевых переменных окружения и флаги CLI ---
 BOT_TOKEN_ENV_VAR = "BOT_TOKEN"
+STT_WORKER_CLI_FLAG = "--stt-worker"
+STT_EVENT_PREFIX = "__STT_EVENT__"
+HF_DOWNLOAD_TIMEOUT_ENV_DEFAULT = "120"
+HF_ETAG_TIMEOUT_ENV_DEFAULT = "30"
 
 # --- Ограничения по длительности и размерам файлов ---
 DEFAULT_MAX_FREE_DURATION_SEC = 60
@@ -140,11 +145,23 @@ ASS_BORDER_STYLE_OUTLINE = 1
 ASS_BORDER_STYLE_BOX = 3
 ROTATION_RIGHT_ANGLES = (90, 270)
 
-# --- Параметры Whisper, очередей, очистки и интерфейса ---
+# --- Параметры Whisper, защиты от зависаний, очередей, очистки и интерфейса ---
 DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_WHISPER_DEVICE = "cpu"
 DEFAULT_WHISPER_COMPUTE_TYPE = "int8"
-DEFAULT_WHISPER_BEAM_SIZE = 5
+DEFAULT_WHISPER_BEAM_SIZE = 2
+DEFAULT_WHISPER_CPU_THREADS = 4
+DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC = 300
+DEFAULT_STT_STALL_TIMEOUT_SEC = 120
+DEFAULT_STT_MAX_TIMEOUT_SEC = 600
+STT_TIMEOUT_PER_AUDIO_SEC = 6
+QUEUE_WAIT_TIMEOUT_SEC = 300
+WATCHDOG_POLL_INTERVAL_SEC = 5
+PROGRESS_EDIT_INTERVAL_SEC = 4.0
+PROCESS_KILL_GRACE_SEC = 3
+OOM_EXIT_CODES = (-9, 137)
+STT_WORKER_CLI_ARGC = 3
+MAX_PROGRESS_PERCENT_RUNNING = 99
 DEFAULT_MAX_CONCURRENT_STT = 1
 DEFAULT_MAX_CONCURRENT_RENDERS = 2
 TEMP_DIR_TTL_SECONDS = 6 * SECONDS_PER_HOUR
@@ -224,8 +241,13 @@ class BotConfig:
     whisper_model: str
     whisper_device: str
     whisper_compute_type: str
+    whisper_beam_size: int
+    whisper_cpu_threads: int
     whisper_vad_filter: bool
     whisper_preload: bool
+    stt_model_load_timeout_sec: int
+    stt_stall_timeout_sec: int
+    stt_max_timeout_sec: int
     max_free_duration_sec: int
     max_url_download_mb: int
     max_concurrent_stt: int
@@ -251,6 +273,19 @@ class BotConfig:
             else STANDARD_TG_UPLOAD_LIMIT_MB
         )
         return limit_mb * BYTES_PER_MEGABYTE
+
+
+def configure_runtime_env(cpu_threads: int = DEFAULT_WHISPER_CPU_THREADS) -> None:
+    """Задаёт безопасные переменные HuggingFace и OpenMP до импорта ML-библиотек."""
+    # Отключаем Xet-протокол HF, который часто зависает в Docker без IPv6
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", HF_DOWNLOAD_TIMEOUT_ENV_DEFAULT)
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", HF_ETAG_TIMEOUT_ENV_DEFAULT)
+    threads_str = str(max(1, cpu_threads))
+    os.environ.setdefault("OMP_NUM_THREADS", threads_str)
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", threads_str)
+    os.environ.setdefault("MKL_NUM_THREADS", threads_str)
 
 
 def parse_bool_env(name: str, default: bool) -> bool:
@@ -309,6 +344,7 @@ def load_config() -> BotConfig:
     temp_dir = Path(os.getenv("TEMP_DIR", "/app/tmp")).expanduser()
     models_dir = Path(os.getenv("WHISPER_MODELS_DIR", "/app/models")).expanduser()
     api_base = os.getenv("TELEGRAM_API_BASE_URL", "").strip() or None
+    default_threads = min(DEFAULT_WHISPER_CPU_THREADS, os.cpu_count() or 2)
 
     return BotConfig(
         bot_token=bot_token,
@@ -321,8 +357,19 @@ def load_config() -> BotConfig:
         whisper_compute_type=os.getenv(
             "WHISPER_COMPUTE_TYPE", DEFAULT_WHISPER_COMPUTE_TYPE
         ).strip(),
+        whisper_beam_size=parse_int_env("WHISPER_BEAM_SIZE", DEFAULT_WHISPER_BEAM_SIZE),
+        whisper_cpu_threads=parse_int_env("WHISPER_CPU_THREADS", default_threads),
         whisper_vad_filter=parse_bool_env("WHISPER_VAD_FILTER", True),
         whisper_preload=parse_bool_env("WHISPER_PRELOAD", False),
+        stt_model_load_timeout_sec=parse_int_env(
+            "STT_MODEL_LOAD_TIMEOUT_SECONDS", DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC
+        ),
+        stt_stall_timeout_sec=parse_int_env(
+            "STT_STALL_TIMEOUT_SECONDS", DEFAULT_STT_STALL_TIMEOUT_SEC
+        ),
+        stt_max_timeout_sec=parse_int_env(
+            "STT_MAX_TIMEOUT_SECONDS", DEFAULT_STT_MAX_TIMEOUT_SEC
+        ),
         max_free_duration_sec=parse_int_env(
             "MAX_FREE_DURATION_SECONDS", DEFAULT_MAX_FREE_DURATION_SEC
         ),
@@ -1071,29 +1118,99 @@ async def validate_media_url(url: str) -> str:
     return url
 
 
+class ProcessCancelledError(RuntimeError):
+    """Исключение при принудительной отмене фонового процесса пользователем."""
+
+
+@dataclass
+class ActiveProcessEntry:
+    """Запись о выполняющемся подпроцессе пользователя для мгновенной отмены."""
+
+    proc: asyncio.subprocess.Process
+    cancelled: bool = False
+
+
+async def terminate_process(proc: asyncio.subprocess.Process) -> None:
+    """Мягко останавливает подпроцесс (SIGTERM), а при зависании добивает SIGKILL."""
+    if proc.returncode is not None:
+        return
+    with suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=PROCESS_KILL_GRACE_SEC)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(Exception):
+            await proc.wait()
+
+
+def register_user_process(
+    registry: dict[int, ActiveProcessEntry] | None,
+    user_id: int | None,
+    proc: asyncio.subprocess.Process,
+) -> ActiveProcessEntry:
+    """Регистрирует активный подпроцесс пользователя в общем реестре."""
+    entry = ActiveProcessEntry(proc=proc)
+    if registry is not None and user_id is not None:
+        registry[user_id] = entry
+    return entry
+
+
+def unregister_user_process(
+    registry: dict[int, ActiveProcessEntry] | None,
+    user_id: int | None,
+    entry: ActiveProcessEntry,
+) -> None:
+    """Удаляет завершённый подпроцесс пользователя из реестра."""
+    if registry is not None and user_id is not None and registry.get(user_id) is entry:
+        registry.pop(user_id, None)
+
+
+async def cancel_user_process(
+    registry: dict[int, ActiveProcessEntry] | None,
+    user_id: int | None,
+) -> bool:
+    """Прерывает текущий активный процесс (STT/FFmpeg/yt-dlp) для пользователя."""
+    if registry is None or user_id is None:
+        return False
+    entry = registry.get(user_id)
+    if entry is None:
+        return False
+    entry.cancelled = True
+    await terminate_process(entry.proc)
+    return True
+
+
 async def run_command(
     args: list[str],
     timeout_sec: int,
     cwd: Path | None = None,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
 ) -> tuple[str, str]:
-    """Запускает внешний процесс асинхронно с контролем таймаута и кода возврата."""
+    """Запускает внешний процесс асинхронно с контролем таймаута и отмены."""
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(cwd) if cwd else None,
     )
+    entry = register_user_process(active_processes, user_id, proc)
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(), timeout=timeout_sec
         )
     except asyncio.TimeoutError as exc:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
+        await terminate_process(proc)
         raise RuntimeError(
-            f"Превышено время выполнения команды ({timeout_sec} сек)"
+            f"Превышено время выполнения команды {args[0]} ({timeout_sec} сек)"
         ) from exc
+    finally:
+        unregister_user_process(active_processes, user_id, entry)
+
+    if entry.cancelled:
+        raise ProcessCancelledError("Операция прервана пользователем")
 
     stdout = stdout_b.decode("utf-8", errors="replace")
     stderr = stderr_b.decode("utf-8", errors="replace")
@@ -1195,7 +1312,12 @@ async def probe_media(video_path: Path) -> MediaInfo:
     )
 
 
-async def extract_audio(video_path: Path, audio_path: Path) -> Path:
+async def extract_audio(
+    video_path: Path,
+    audio_path: Path,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
+) -> Path:
     """Извлекает моно-аудиодорожку 16 кГц PCM WAV для распознавания в faster-whisper."""
     await run_command(
         [
@@ -1213,6 +1335,8 @@ async def extract_audio(video_path: Path, audio_path: Path) -> Path:
             str(audio_path),
         ],
         timeout_sec=FFMPEG_TIMEOUT_SEC,
+        user_id=user_id,
+        active_processes=active_processes,
     )
     return audio_path
 
@@ -1252,6 +1376,8 @@ async def download_url_media(
     url: str,
     session_dir: Path,
     max_download_mb: int,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
 ) -> Path:
     """Скачивает видео по внешней ссылке через yt-dlp в обход лимитов Telegram."""
     output_template = str(session_dir / "source_url.%(ext)s")
@@ -1278,6 +1404,8 @@ async def download_url_media(
             url,
         ],
         timeout_sec=YTDLP_DOWNLOAD_TIMEOUT_SEC,
+        user_id=user_id,
+        active_processes=active_processes,
     )
 
     candidates = [
@@ -1303,6 +1431,8 @@ async def compress_video(
     output_path: Path,
     duration_sec: float,
     target_bytes: int,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
 ) -> Path:
     """Сжимает готовое видео под целевой лимит размера для отправки в Telegram."""
     safe_duration = max(1.0, duration_sec)
@@ -1355,6 +1485,8 @@ async def compress_video(
             str(output_path),
         ],
         timeout_sec=FFMPEG_TIMEOUT_SEC,
+        user_id=user_id,
+        active_processes=active_processes,
     )
     return output_path
 
@@ -1365,6 +1497,8 @@ async def render_subtitles(
     output_path: Path,
     media_info: MediaInfo,
     max_upload_bytes: int,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
 ) -> tuple[Path, bool]:
     """Вшивает ASS-субтитры в видео через FFmpeg и при необходимости сжимает итог."""
     # Запускаем FFmpeg с cwd в папке ASS-файла, чтобы избежать проблем экранирования пути
@@ -1396,6 +1530,8 @@ async def render_subtitles(
         ],
         timeout_sec=FFMPEG_TIMEOUT_SEC,
         cwd=ass_path.parent,
+        user_id=user_id,
+        active_processes=active_processes,
     )
 
     if output_path.stat().st_size <= max_upload_bytes:
@@ -1407,6 +1543,8 @@ async def render_subtitles(
         output_path=compressed_path,
         duration_sec=media_info.duration_sec,
         target_bytes=max_upload_bytes,
+        user_id=user_id,
+        active_processes=active_processes,
     )
     return compressed_path, True
 
@@ -1436,7 +1574,27 @@ class SubtitleCue:
     words: list[WordTiming]
 
 
-_WHISPER_MODEL_CACHE: WhisperModel | None = None
+_WHISPER_MODEL_CACHE: Any = None
+
+
+def clear_stale_hf_locks(models_dir: Path) -> int:
+    """Удаляет зависшие .lock-файлы HuggingFace в кеше моделей после сбоев."""
+    locks_dir = models_dir / ".locks"
+    if not locks_dir.exists():
+        return 0
+    removed = 0
+    for lock_file in locks_dir.rglob("*.lock"):
+        with suppress(OSError):
+            lock_file.unlink()
+            removed += 1
+    return removed
+
+
+def emit_worker_event(event_type: str, **payload: Any) -> None:
+    """Отправляет служебное JSON-событие прогресса из подпроцесса STT в stdout."""
+    line = json.dumps({"event": event_type, **payload}, ensure_ascii=False)
+    sys.stdout.write(f"{STT_EVENT_PREFIX}{line}\n")
+    sys.stdout.flush()
 
 
 def load_pcm_audio(audio_path: Path) -> np.ndarray:
@@ -1458,23 +1616,47 @@ def load_pcm_audio(audio_path: Path) -> np.ndarray:
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
-def load_whisper_model(config: BotConfig) -> WhisperModel:
-    """Лениво загружает и кеширует локальную модель faster-whisper."""
+def load_whisper_model(config: BotConfig, emit_progress: bool = False) -> Any:
+    """Загружает локальную модель faster-whisper (сначала из офлайн-кеша, затем по HTTPS)."""
     global _WHISPER_MODEL_CACHE
-    if _WHISPER_MODEL_CACHE is None:
-        ensure_directory(config.models_dir)
-        logger.info(
-            "Загрузка модели faster-whisper: model=%s device=%s compute=%s",
-            config.whisper_model,
-            config.whisper_device,
-            config.whisper_compute_type,
-        )
+    if _WHISPER_MODEL_CACHE is not None:
+        return _WHISPER_MODEL_CACHE
+
+    configure_runtime_env(config.whisper_cpu_threads)
+    from faster_whisper import WhisperModel
+
+    ensure_directory(config.models_dir)
+    common_kwargs: dict[str, Any] = {
+        "device": config.whisper_device,
+        "compute_type": config.whisper_compute_type,
+        "cpu_threads": config.whisper_cpu_threads,
+        "download_root": str(config.models_dir),
+    }
+
+    # Сначала пробуем загрузить уже скачанную модель без обращений в сеть
+    try:
+        if emit_progress:
+            emit_worker_event("stage", stage="loading_model", model=config.whisper_model)
         _WHISPER_MODEL_CACHE = WhisperModel(
             config.whisper_model,
-            device=config.whisper_device,
-            compute_type=config.whisper_compute_type,
-            download_root=str(config.models_dir),
+            local_files_only=True,
+            **common_kwargs,
         )
+        return _WHISPER_MODEL_CACHE
+    except Exception:
+        logger.info(
+            "Модель %s не найдена в локальном кеше, скачиваю с HuggingFace…",
+            config.whisper_model,
+        )
+
+    clear_stale_hf_locks(config.models_dir)
+    if emit_progress:
+        emit_worker_event("stage", stage="downloading_model", model=config.whisper_model)
+    _WHISPER_MODEL_CACHE = WhisperModel(
+        config.whisper_model,
+        local_files_only=False,
+        **common_kwargs,
+    )
     return _WHISPER_MODEL_CACHE
 
 
@@ -1579,30 +1761,127 @@ def run_whisper_inference(
     language: str,
     is_vertical: bool,
     config: BotConfig,
+    emit_progress: bool = False,
 ) -> tuple[list[SubtitleCue], str]:
-    """Выполняет синхронное распознавание речи и возвращает реплики + определённый язык."""
+    """Выполняет синхронное распознавание речи и публикует прогресс по сегментам."""
     audio_samples = load_pcm_audio(audio_path)
     if audio_samples.size == 0:
         return [], language
 
-    model = load_whisper_model(config)
+    total_duration_sec = float(audio_samples.size) / WHISPER_AUDIO_SAMPLE_RATE
+    model = load_whisper_model(config, emit_progress=emit_progress)
     lang_param = None if language == "auto" else language
 
+    if emit_progress:
+        emit_worker_event("stage", stage="transcribing", duration=round(total_duration_sec, 2))
+
+    # condition_on_previous_text=False защищает от бесконечных циклов повторов Whisper
     segments_iter, info = model.transcribe(
         audio_samples,
         language=lang_param,
-        beam_size=DEFAULT_WHISPER_BEAM_SIZE,
+        beam_size=config.whisper_beam_size,
         word_timestamps=True,
         vad_filter=config.whisper_vad_filter,
+        condition_on_previous_text=False,
     )
 
     all_words: list[WordTiming] = []
     for segment in segments_iter:
         all_words.extend(extract_segment_words(segment))
+        if emit_progress and total_duration_sec > 0:
+            processed_sec = min(total_duration_sec, float(getattr(segment, "end", 0.0)))
+            percent = min(
+                MAX_PROGRESS_PERCENT_RUNNING,
+                int((processed_sec / total_duration_sec) * PERCENT_MULTIPLIER),
+            )
+            emit_worker_event(
+                "progress",
+                processed_sec=round(processed_sec, 1),
+                total_sec=round(total_duration_sec, 1),
+                percent=percent,
+            )
 
     detected_lang = getattr(info, "language", None) or language
     cues = group_words_to_cues(all_words, is_vertical=is_vertical)
     return cues, detected_lang
+
+
+def run_stt_worker_cli(request_path: Path) -> int:
+    """Точка входа изолированного подпроцесса распознавания (--stt-worker)."""
+    try:
+        req = json.loads(request_path.read_text(encoding="utf-8"))
+        worker_cfg = BotConfig(
+            bot_token="",
+            admin_ids=frozenset(),
+            db_path=Path(req["models_dir"]),
+            temp_dir=Path(req["audio_path"]).parent,
+            models_dir=Path(req["models_dir"]),
+            whisper_model=str(req["whisper_model"]),
+            whisper_device=str(req["whisper_device"]),
+            whisper_compute_type=str(req["whisper_compute_type"]),
+            whisper_beam_size=int(req["whisper_beam_size"]),
+            whisper_cpu_threads=int(req["whisper_cpu_threads"]),
+            whisper_vad_filter=bool(req["whisper_vad_filter"]),
+            whisper_preload=False,
+            stt_model_load_timeout_sec=DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC,
+            stt_stall_timeout_sec=DEFAULT_STT_STALL_TIMEOUT_SEC,
+            stt_max_timeout_sec=DEFAULT_STT_MAX_TIMEOUT_SEC,
+            max_free_duration_sec=DEFAULT_MAX_FREE_DURATION_SEC,
+            max_url_download_mb=DEFAULT_MAX_URL_DOWNLOAD_MB,
+            max_concurrent_stt=DEFAULT_MAX_CONCURRENT_STT,
+            max_concurrent_renders=DEFAULT_MAX_CONCURRENT_RENDERS,
+            telegram_api_base_url=None,
+        )
+        configure_runtime_env(worker_cfg.whisper_cpu_threads)
+
+        cues, detected_lang = run_whisper_inference(
+            audio_path=Path(req["audio_path"]),
+            language=str(req["language"]),
+            is_vertical=bool(req["is_vertical"]),
+            config=worker_cfg,
+            emit_progress=True,
+        )
+        result_path = Path(req["result_path"])
+        cues_path = Path(req["cues_path"])
+        serialize_cues_json(cues, cues_path)
+        result_path.write_text(
+            json.dumps(
+                {"detected_language": detected_lang, "cues_path": str(cues_path)},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        emit_worker_event("done", detected_language=detected_lang, cue_count=len(cues))
+        return 0
+    except Exception as exc:
+        emit_worker_event("error", message=str(exc))
+        logger.exception("Сбой в подпроцессе распознавания STT")
+        return 1
+
+
+def build_worker_env(config: BotConfig) -> dict[str, str]:
+    """Готовит переменные окружения для изолированного подпроцесса Whisper."""
+    env = os.environ.copy()
+    env.setdefault("HF_HUB_DISABLE_XET", "1")
+    env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
+    env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", HF_DOWNLOAD_TIMEOUT_ENV_DEFAULT)
+    env.setdefault("HF_HUB_ETAG_TIMEOUT", HF_ETAG_TIMEOUT_ENV_DEFAULT)
+    threads_str = str(max(1, config.whisper_cpu_threads))
+    env["OMP_NUM_THREADS"] = threads_str
+    env["OPENBLAS_NUM_THREADS"] = threads_str
+    env["MKL_NUM_THREADS"] = threads_str
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def read_stderr_tail(stderr_path: Path) -> str:
+    """Безопасно читает хвост лога ошибок подпроцесса для диагностики."""
+    if not stderr_path.exists():
+        return ""
+    with suppress(OSError):
+        raw = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        return raw[-STDERR_TAIL_MAX_CHARS:]
+    return ""
 
 
 async def transcribe_audio(
@@ -1610,11 +1889,182 @@ async def transcribe_audio(
     language: str,
     is_vertical: bool,
     config: BotConfig,
+    audio_duration_sec: float = 0.0,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> tuple[list[SubtitleCue], str]:
-    """Асинхронная обёртка над локальным распознаванием речи faster-whisper."""
-    return await asyncio.to_thread(
-        run_whisper_inference, audio_path, language, is_vertical, config
+    """Запускает распознавание в изолированном подпроцессе с контролем зависаний и прогрессом."""
+    work_dir = audio_path.parent
+    request_path = work_dir / "stt_request.json"
+    result_path = work_dir / "stt_result.json"
+    cues_path = work_dir / "stt_cues.json"
+    stderr_path = work_dir / "stt_worker.stderr.log"
+
+    request_payload = {
+        "audio_path": str(audio_path.resolve()),
+        "result_path": str(result_path.resolve()),
+        "cues_path": str(cues_path.resolve()),
+        "models_dir": str(config.models_dir.resolve()),
+        "language": language,
+        "is_vertical": is_vertical,
+        "whisper_model": config.whisper_model,
+        "whisper_device": config.whisper_device,
+        "whisper_compute_type": config.whisper_compute_type,
+        "whisper_beam_size": config.whisper_beam_size,
+        "whisper_cpu_threads": config.whisper_cpu_threads,
+        "whisper_vad_filter": config.whisper_vad_filter,
+    }
+    request_path.write_text(
+        json.dumps(request_payload, ensure_ascii=False), encoding="utf-8"
     )
+
+    total_budget_sec = max(
+        config.stt_max_timeout_sec,
+        int(audio_duration_sec * STT_TIMEOUT_PER_AUDIO_SEC)
+        + config.stt_model_load_timeout_sec,
+    )
+
+    stderr_handle = stderr_path.open("wb")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).resolve()),
+            STT_WORKER_CLI_FLAG,
+            str(request_path.resolve()),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr_handle,
+            env=build_worker_env(config),
+        )
+    except Exception:
+        stderr_handle.close()
+        raise
+
+    entry = register_user_process(active_processes, user_id, proc)
+    job_started_at = time.monotonic()
+    stage = "starting"
+    stage_started_at = job_started_at
+    last_progress_at = job_started_at
+    last_percent = 0
+    last_processed_sec = 0.0
+    total_sec = audio_duration_sec
+    worker_error: str | None = None
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if entry.cancelled:
+                raise ProcessCancelledError("Распознавание отменено пользователем")
+
+            now = time.monotonic()
+            if (now - job_started_at) > total_budget_sec:
+                await terminate_process(proc)
+                raise TimeoutError(
+                    f"Превышено максимальное время распознавания ({total_budget_sec} сек) — "
+                    "процесс остановлен."
+                )
+
+            if stage in ("starting", "downloading_model", "loading_model"):
+                if (now - stage_started_at) > config.stt_model_load_timeout_sec:
+                    await terminate_process(proc)
+                    clear_stale_hf_locks(config.models_dir)
+                    raise TimeoutError(
+                        f"Загрузка модели «{config.whisper_model}» зависла "
+                        f"(более {config.stt_model_load_timeout_sec} сек). "
+                        "Проверьте доступ контейнера к huggingface.co и повторите попытку."
+                    )
+            elif (now - last_progress_at) > config.stt_stall_timeout_sec:
+                await terminate_process(proc)
+                raise TimeoutError(
+                    f"Распознавание речи зависло (нет прогресса более "
+                    f"{config.stt_stall_timeout_sec} сек) и было принудительно остановлено."
+                )
+
+            try:
+                raw_line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=WATCHDOG_POLL_INTERVAL_SEC
+                )
+            except asyncio.TimeoutError:
+                if on_progress is not None:
+                    await on_progress(
+                        {
+                            "stage": stage,
+                            "elapsed_sec": time.monotonic() - job_started_at,
+                            "percent": last_percent,
+                            "processed_sec": last_processed_sec,
+                            "total_sec": total_sec,
+                        }
+                    )
+                continue
+
+            if not raw_line:
+                break
+
+            decoded = raw_line.decode("utf-8", errors="replace").strip()
+            if not decoded.startswith(STT_EVENT_PREFIX):
+                continue
+
+            with suppress(json.JSONDecodeError):
+                evt = json.loads(decoded[len(STT_EVENT_PREFIX) :])
+                evt_type = evt.get("event")
+                now = time.monotonic()
+
+                if evt_type == "stage":
+                    stage = str(evt.get("stage", stage))
+                    stage_started_at = now
+                    last_progress_at = now
+                    if evt.get("duration"):
+                        total_sec = float(evt["duration"])
+                    logger.info(
+                        "STT этап=%s | user=%s | model=%s",
+                        stage,
+                        user_id,
+                        config.whisper_model,
+                    )
+                elif evt_type == "progress":
+                    last_progress_at = now
+                    last_percent = int(evt.get("percent", last_percent))
+                    last_processed_sec = float(evt.get("processed_sec", last_processed_sec))
+                    if evt.get("total_sec"):
+                        total_sec = float(evt["total_sec"])
+                elif evt_type == "error":
+                    worker_error = str(evt.get("message", "Неизвестная ошибка STT"))
+
+                if on_progress is not None and evt_type in ("stage", "progress"):
+                    await on_progress(
+                        {
+                            "stage": stage,
+                            "elapsed_sec": now - job_started_at,
+                            "percent": last_percent,
+                            "processed_sec": last_processed_sec,
+                            "total_sec": total_sec,
+                        }
+                    )
+
+        await proc.wait()
+    finally:
+        stderr_handle.close()
+        unregister_user_process(active_processes, user_id, entry)
+
+    if entry.cancelled:
+        raise ProcessCancelledError("Распознавание отменено пользователем")
+
+    if proc.returncode != 0 or not result_path.exists():
+        stderr_tail = read_stderr_tail(stderr_path)
+        if stderr_tail:
+            logger.error("STT stderr (код %s): %s", proc.returncode, stderr_tail)
+        if proc.returncode in OOM_EXIT_CODES and not worker_error:
+            raise RuntimeError(
+                f"Процесс распознавания завершён системой (вероятно, не хватило RAM "
+                f"для модели «{config.whisper_model}» — попробуйте WHISPER_MODEL=base или tiny)."
+            )
+        detail = worker_error or stderr_tail or f"код возврата {proc.returncode}"
+        raise RuntimeError(detail)
+
+    result_data = json.loads(result_path.read_text(encoding="utf-8"))
+    cues = deserialize_cues_json(Path(result_data["cues_path"]))
+    detected_lang = str(result_data.get("detected_language") or language)
+    return cues, detected_lang
 
 
 # =============================================================================
@@ -2410,6 +2860,19 @@ class AdminFlow(StatesGroup):
     waiting_target_user = State()
 
 
+def build_processing_keyboard() -> InlineKeyboardMarkup:
+    """Строит кнопку принудительной отмены во время долгой обработки."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✖️ Прервать обработку", callback_data="flow:cancel"
+                )
+            ]
+        ]
+    )
+
+
 def build_language_keyboard(preferred_lang: str) -> InlineKeyboardMarkup:
     """Строит клавиатуру выбора языка речи с отметкой последнего выбора."""
     buttons: list[InlineKeyboardButton] = []
@@ -2573,6 +3036,49 @@ def format_srt_preview(cues: list[SubtitleCue]) -> str:
     return "\n".join(lines)
 
 
+def format_stt_progress_text(
+    lang_label: str,
+    model_name: str,
+    payload: dict[str, Any],
+) -> str:
+    """Форматирует живой статус этапа распознавания речи для сообщения в Telegram."""
+    stage = str(payload.get("stage", "starting"))
+    elapsed_sec = float(payload.get("elapsed_sec", 0.0))
+    elapsed_txt = format_duration_human(elapsed_sec)
+    safe_lang = html.escape(lang_label)
+    safe_model = html.escape(model_name)
+
+    if stage == "downloading_model":
+        return (
+            f"📥 Скачиваю модель распознавания «<code>{safe_model}</code>» "
+            f"(первый запуск)…\n"
+            f"⏱ Прошло: <b>{elapsed_txt}</b> · повторно скачиваться не будет."
+        )
+    if stage == "loading_model":
+        return (
+            f"🧠 Загружаю модель «<code>{safe_model}</code>» в память…\n"
+            f"⏱ Прошло: <b>{elapsed_txt}</b>"
+        )
+    if stage == "transcribing":
+        percent = int(payload.get("percent", 0))
+        processed = float(payload.get("processed_sec", 0.0))
+        total = float(payload.get("total_sec", 0.0))
+        if total > 0 and processed > 0:
+            return (
+                f"🎙 Распознаю речь ({safe_lang})… <b>{percent}%</b>\n"
+                f"📊 Обработано: <b>{processed:.0f} / {total:.0f} сек</b> · "
+                f"прошло <b>{elapsed_txt}</b>"
+            )
+        return (
+            f"🎙 Распознаю речь ({safe_lang})…\n"
+            f"⏱ Прошло: <b>{elapsed_txt}</b>"
+        )
+    return (
+        f"⚙️ Запускаю движок распознавания ({safe_lang})…\n"
+        f"⏱ Прошло: <b>{elapsed_txt}</b>"
+    )
+
+
 async def reset_user_session(
     state: FSMContext,
     config: BotConfig,
@@ -2664,12 +3170,14 @@ async def handle_start_command(
     message: Message,
     state: FSMContext,
     config: BotConfig,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Приветствует пользователя, регистрирует его в БД и объясняет порядок работы."""
-    await reset_user_session(state, config, mark_cancelled=True)
     user = message.from_user
     if not user:
         return
+    await cancel_user_process(active_processes, user.id)
+    await reset_user_session(state, config, mark_cancelled=True)
 
     user_row = await upsert_user(
         config.db_path, user.id, user.username, user.full_name
@@ -2732,12 +3240,15 @@ async def handle_cancel_command(
     message: Message,
     state: FSMContext,
     config: BotConfig,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
-    """Отменяет текущую сессию обработки видео и очищает временные файлы."""
+    """Отменяет текущую сессию обработки видео, останавливает процесс и чистит файлы."""
+    uid = message.from_user.id if message.from_user else None
+    killed = await cancel_user_process(active_processes, uid)
     current = await state.get_state()
     await reset_user_session(state, config, mark_cancelled=True)
-    if current:
-        await message.answer("✖️ Текущая обработка отменена. Пришлите новое видео или ссылку.")
+    if current or killed:
+        await message.answer("✖️ Текущая обработка прервана. Пришлите новое видео или ссылку.")
     else:
         await message.answer("Активной обработки нет. Пришлите видео или ссылку на него.")
 
@@ -2747,14 +3258,18 @@ async def handle_cancel_callback(
     callback: CallbackQuery,
     state: FSMContext,
     config: BotConfig,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Обрабатывает нажатие кнопки отмены на любом этапе пользовательского флоу."""
+    uid = callback.from_user.id if callback.from_user else None
+    await cancel_user_process(active_processes, uid)
     await reset_user_session(state, config, mark_cancelled=True)
     await callback.answer("Отменено")
     if callback.message:
-        await callback.message.edit_text(
-            "✖️ Обработка отменена. Пришлите новое видео или ссылку, когда будете готовы."
-        )
+        with suppress(Exception):
+            await callback.message.edit_text(
+                "✖️ Обработка прервана. Пришлите новое видео или ссылку, когда будете готовы."
+            )
 
 
 # --- Шаг 2. Приём видео (Telegram-файл или ссылка) ---
@@ -2880,6 +3395,7 @@ async def handle_url_message(
     message: Message,
     state: FSMContext,
     config: BotConfig,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Скачивает видео по внешней ссылке в обход лимита Telegram на размер входящих файлов."""
     user = message.from_user
@@ -2920,7 +3436,10 @@ async def handle_url_message(
             )
             return
 
-    await status_msg.edit_text("⏳ Скачиваю видео по ссылке напрямую…")
+    await status_msg.edit_text(
+        "⏳ Скачиваю видео по ссылке напрямую…",
+        reply_markup=build_processing_keyboard(),
+    )
     session_dir = create_session_dir(config.temp_dir, user.id)
 
     try:
@@ -2928,7 +3447,12 @@ async def handle_url_message(
             url=url,
             session_dir=session_dir,
             max_download_mb=config.max_url_download_mb,
+            user_id=user.id,
+            active_processes=active_processes,
         )
+    except ProcessCancelledError:
+        cleanup_session_dir(str(session_dir))
+        return
     except Exception as exc:
         cleanup_session_dir(str(session_dir))
         logger.warning("Ошибка скачивания по URL %s: %s", url, exc)
@@ -2965,6 +3489,7 @@ async def handle_language_callback(
     state: FSMContext,
     config: BotConfig,
     stt_semaphore: asyncio.Semaphore,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Запускает извлечение аудио и распознавание речи, отправляет черновик .srt."""
     if not callback.data or not callback.message or not callback.from_user:
@@ -2979,44 +3504,108 @@ async def handle_language_callback(
     video_path = Path(str(data.get("video_path", "")))
     session_dir = Path(str(data.get("session_dir", "")))
     job_id = int(data.get("job_id", 0))
+    duration_sec = float(data.get("duration_sec", 0.0))
+    user_id = callback.from_user.id
+
     if not video_path.exists():
         await callback.answer("Сессия устарела", show_alert=True)
         await reset_user_session(state, config)
         return
 
-    await set_user_language(config.db_path, callback.from_user.id, lang_code)
+    await set_user_language(config.db_path, user_id, lang_code)
     await state.set_state(SubtitleFlow.transcribing)
     await callback.answer()
 
     lang_label = get_language_label(lang_code)
-    await callback.message.edit_text(
-        f"🎙 Распознаю речь ({html.escape(lang_label)})…\n"
-        "Это займёт немного времени, пожалуйста, подождите."
-    )
+    if stt_semaphore.locked():
+        await callback.message.edit_text(
+            f"⏳ Вы в очереди на распознавание речи ({html.escape(lang_label)})…\n"
+            "Как только ресурс освободится, обработка начнётся автоматически.",
+            reply_markup=build_processing_keyboard(),
+        )
+    else:
+        await callback.message.edit_text(
+            f"🎙 Подготавливаю аудио и запускаю распознавание ({html.escape(lang_label)})…",
+            reply_markup=build_processing_keyboard(),
+        )
 
     started_at = time.monotonic()
     audio_path = session_dir / "audio.wav"
     is_vertical = int(data.get("video_height", 0)) > int(data.get("video_width", 0))
+    last_edit_at = 0.0
+    last_rendered_text = ""
 
-    try:
-        async with stt_semaphore:
-            await extract_audio(video_path, audio_path)
-            cues, detected_lang = await transcribe_audio(
-                audio_path=audio_path,
-                language=lang_code,
-                is_vertical=is_vertical,
-                config=config,
+    async def update_progress_message(payload: dict[str, Any]) -> None:
+        nonlocal last_edit_at, last_rendered_text
+        now = time.monotonic()
+        if (now - last_edit_at) < PROGRESS_EDIT_INTERVAL_SEC:
+            return
+        new_text = format_stt_progress_text(lang_label, config.whisper_model, payload)
+        if new_text == last_rendered_text:
+            return
+        last_edit_at = now
+        last_rendered_text = new_text
+        with suppress(Exception):
+            await callback.message.edit_text(
+                new_text, reply_markup=build_processing_keyboard()
             )
+
+    acquired = False
+    try:
+        try:
+            await asyncio.wait_for(
+                stt_semaphore.acquire(), timeout=QUEUE_WAIT_TIMEOUT_SEC
+            )
+            acquired = True
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(
+                "Слишком долгое ожидание в очереди на распознавание — попробуйте позже."
+            ) from exc
+
+        # Если пользователь успел отменить задачу, пока ждал в очереди
+        if await state.get_state() != SubtitleFlow.transcribing.state:
+            return
+
+        await extract_audio(
+            video_path,
+            audio_path,
+            user_id=user_id,
+            active_processes=active_processes,
+        )
+        cues, detected_lang = await transcribe_audio(
+            audio_path=audio_path,
+            language=lang_code,
+            is_vertical=is_vertical,
+            config=config,
+            audio_duration_sec=duration_sec,
+            user_id=user_id,
+            active_processes=active_processes,
+            on_progress=update_progress_message,
+        )
+    except ProcessCancelledError:
+        return
+    except TimeoutError as exc:
+        logger.warning("Таймаут/зависание STT для job_id=%s: %s", job_id, exc)
+        if job_id:
+            await mark_job_failed(config.db_path, job_id)
+        await reset_user_session(state, config)
+        with suppress(Exception):
+            await callback.message.edit_text(f"⏱ {html.escape(str(exc))}")
+        return
     except Exception as exc:
         logger.exception("Ошибка распознавания речи для job_id=%s", job_id)
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        await callback.message.edit_text(
-            "❌ Ошибка при распознавании речи: "
-            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
-        )
+        with suppress(Exception):
+            await callback.message.edit_text(
+                "❌ Ошибка при распознавании речи: "
+                f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
+            )
         return
+    finally:
+        if acquired:
+            stt_semaphore.release()
 
     stt_elapsed = time.monotonic() - started_at
 
@@ -3228,9 +3817,10 @@ async def handle_position_callback(
     state: FSMContext,
     config: BotConfig,
     render_semaphore: asyncio.Semaphore,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Генерирует ASS-файл, вшивает субтитры через FFmpeg и отправляет готовое видео."""
-    if not callback.data or not callback.message:
+    if not callback.data or not callback.message or not callback.from_user:
         return
 
     position_key = callback.data.split(":", 1)[1]
@@ -3244,6 +3834,7 @@ async def handle_position_callback(
     session_dir = Path(str(data.get("session_dir", "")))
     active_cues_path = Path(str(data.get("active_cues_path", "")))
     job_id = int(data.get("job_id", 0))
+    user_id = callback.from_user.id
 
     if not video_path.exists() or not active_cues_path.exists():
         await callback.answer("Сессия устарела", show_alert=True)
@@ -3259,7 +3850,8 @@ async def handle_position_callback(
         f"🎬 Вшиваю субтитры…\n"
         f"• Стиль: <b>{style_preset['name']}</b>\n"
         f"• Расположение: <b>{pos_preset['name']}</b>\n\n"
-        "⏳ Идёт рендеринг видео, скоро отправлю готовый файл."
+        "⏳ Идёт рендеринг видео, скоро отправлю готовый файл.",
+        reply_markup=build_processing_keyboard(),
     )
 
     video_width = int(data.get("video_width", ASS_PLAYRES_FALLBACK_WIDTH))
@@ -3276,6 +3868,7 @@ async def handle_position_callback(
     ass_path = session_dir / "subtitles.ass"
     raw_output_path = session_dir / "rendered.mp4"
 
+    acquired = False
     try:
         cues = deserialize_cues_json(active_cues_path)
         generate_ass_file(
@@ -3286,24 +3879,44 @@ async def handle_position_callback(
             video_height=video_height,
             output_path=ass_path,
         )
-        async with render_semaphore:
-            final_video_path, was_compressed = await render_subtitles(
-                video_path=video_path,
-                ass_path=ass_path,
-                output_path=raw_output_path,
-                media_info=media_info,
-                max_upload_bytes=config.max_tg_upload_bytes,
+        try:
+            await asyncio.wait_for(
+                render_semaphore.acquire(), timeout=QUEUE_WAIT_TIMEOUT_SEC
             )
+            acquired = True
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(
+                "Слишком долгое ожидание в очереди на рендеринг — попробуйте позже."
+            ) from exc
+
+        if await state.get_state() != SubtitleFlow.rendering.state:
+            return
+
+        final_video_path, was_compressed = await render_subtitles(
+            video_path=video_path,
+            ass_path=ass_path,
+            output_path=raw_output_path,
+            media_info=media_info,
+            max_upload_bytes=config.max_tg_upload_bytes,
+            user_id=user_id,
+            active_processes=active_processes,
+        )
+    except ProcessCancelledError:
+        return
     except Exception as exc:
         logger.exception("Ошибка рендеринга для job_id=%s", job_id)
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        await callback.message.edit_text(
-            "❌ Ошибка при вшивании субтитров: "
-            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
-        )
+        with suppress(Exception):
+            await callback.message.edit_text(
+                "❌ Ошибка при вшивании субтитров: "
+                f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
+            )
         return
+    finally:
+        if acquired:
+            render_semaphore.release()
 
     render_elapsed = time.monotonic() - started_at
 
@@ -3354,9 +3967,10 @@ async def handle_position_callback(
 
 @user_router.message(StateFilter(SubtitleFlow.transcribing, SubtitleFlow.rendering))
 async def handle_busy_message(message: Message) -> None:
-    """Просит пользователя дождаться завершения текущей тяжёлой операции."""
+    """Просит пользователя дождаться завершения текущей операции или отменить её."""
     await message.answer(
-        "⏳ Сейчас идёт обработка вашего видео — пожалуйста, дождитесь завершения."
+        "⏳ Сейчас идёт обработка вашего видео — дождитесь завершения "
+        "или отправьте /cancel, чтобы принудительно прервать задачу."
     )
 
 
@@ -3467,6 +4081,7 @@ async def handle_admin_command(
     message: Message,
     state: FSMContext,
     config: BotConfig,
+    active_processes: dict[int, ActiveProcessEntry],
 ) -> None:
     """Открывает главное меню админ-панели."""
     uid = message.from_user.id if message.from_user else None
@@ -3474,6 +4089,7 @@ async def handle_admin_command(
         await message.answer("⛔️ У вас нет прав доступа к админ-панели.")
         return
 
+    await cancel_user_process(active_processes, uid)
     await reset_user_session(state, config, mark_cancelled=True)
     await message.answer(
         "🛠 <b>Админ-панель</b>\n\n"
@@ -3731,6 +4347,7 @@ def create_dispatcher(config: BotConfig) -> Dispatcher:
     dp["config"] = config
     dp["stt_semaphore"] = asyncio.Semaphore(config.max_concurrent_stt)
     dp["render_semaphore"] = asyncio.Semaphore(config.max_concurrent_renders)
+    dp["active_processes"] = {}
 
     # Роутер админ-панели регистрируется раньше пользовательского,
     # чтобы команды /admin и ввод в админке имели приоритет.
@@ -3751,11 +4368,16 @@ async def run_cleanup_scheduler(temp_dir: Path) -> None:
 async def run_bot() -> None:
     """Инициализирует инфраструктуру и запускает polling Telegram-бота."""
     config = load_config()
+    configure_runtime_env(config.whisper_cpu_threads)
     verify_ffmpeg_binaries()
 
     ensure_directory(config.temp_dir)
     ensure_directory(config.models_dir)
     await init_database(config.db_path)
+
+    removed_locks = clear_stale_hf_locks(config.models_dir)
+    if removed_locks:
+        logger.info("Удалено зависших HF lock-файлов при старте: %d", removed_locks)
 
     removed_at_start = purge_stale_dirs(config.temp_dir)
     if removed_at_start:
@@ -3769,10 +4391,12 @@ async def run_bot() -> None:
     cleanup_task = asyncio.create_task(run_cleanup_scheduler(config.temp_dir))
 
     logger.info(
-        "Бот запущен | модель=%s (%s/%s) | админов=%d | лимит=%d сек",
+        "Бот запущен | модель=%s (%s/%s, beam=%d, threads=%d) | админов=%d | лимит=%d сек",
         config.whisper_model,
         config.whisper_device,
         config.whisper_compute_type,
+        config.whisper_beam_size,
+        config.whisper_cpu_threads,
         len(config.admin_ids),
         config.max_free_duration_sec,
     )
@@ -3782,8 +4406,13 @@ async def run_bot() -> None:
         cleanup_task.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup_task
+        active_map: dict[int, ActiveProcessEntry] = dp["active_processes"]
+        for entry in list(active_map.values()):
+            await terminate_process(entry.proc)
         await bot.session.close()
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == STT_WORKER_CLI_ARGC and sys.argv[1] == STT_WORKER_CLI_FLAG:
+        sys.exit(run_stt_worker_cli(Path(sys.argv[2])))
     asyncio.run(run_bot())
