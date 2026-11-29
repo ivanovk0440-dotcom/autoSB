@@ -29,6 +29,7 @@ import shutil
 import socket
 import time
 import uuid
+import wave
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import aiosqlite
+import numpy as np
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -76,6 +78,8 @@ MAX_SRT_UPLOAD_BYTES = 2 * BYTES_PER_MEGABYTE
 # --- Параметры FFmpeg, FFprobe и yt-dlp ---
 WHISPER_AUDIO_SAMPLE_RATE = 16000
 WHISPER_AUDIO_CHANNELS = 1
+PCM_INT16_SAMPLE_WIDTH = 2
+PCM_INT16_SCALE = 32768.0
 FFMPEG_DEFAULT_CRF = 20
 FFMPEG_DEFAULT_PRESET = "medium"
 FFMPEG_COMPRESS_PRESET = "fast"
@@ -1435,6 +1439,25 @@ class SubtitleCue:
 _WHISPER_MODEL_CACHE: WhisperModel | None = None
 
 
+def load_pcm_audio(audio_path: Path) -> np.ndarray:
+    """Читает 16 кГц 16-бит PCM WAV напрямую в float32-массив в обход PyAV."""
+    with wave.open(str(audio_path), "rb") as wav_file:
+        if wav_file.getsampwidth() != PCM_INT16_SAMPLE_WIDTH:
+            raise ValueError(
+                f"Неожиданная разрядность WAV: {wav_file.getsampwidth()} байт"
+            )
+        channels = wav_file.getnchannels()
+        raw_frames = wav_file.readframes(wav_file.getnframes())
+
+    if not raw_frames:
+        return np.zeros(0, dtype=np.float32)
+
+    samples = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / PCM_INT16_SCALE
+    if channels > WHISPER_AUDIO_CHANNELS:
+        samples = samples.reshape(-1, channels).mean(axis=1).astype(np.float32)
+    return np.ascontiguousarray(samples, dtype=np.float32)
+
+
 def load_whisper_model(config: BotConfig) -> WhisperModel:
     """Лениво загружает и кеширует локальную модель faster-whisper."""
     global _WHISPER_MODEL_CACHE
@@ -1558,11 +1581,15 @@ def run_whisper_inference(
     config: BotConfig,
 ) -> tuple[list[SubtitleCue], str]:
     """Выполняет синхронное распознавание речи и возвращает реплики + определённый язык."""
+    audio_samples = load_pcm_audio(audio_path)
+    if audio_samples.size == 0:
+        return [], language
+
     model = load_whisper_model(config)
     lang_param = None if language == "auto" else language
 
     segments_iter, info = model.transcribe(
-        str(audio_path),
+        audio_samples,
         language=lang_param,
         beam_size=DEFAULT_WHISPER_BEAM_SIZE,
         word_timestamps=True,
