@@ -85,9 +85,28 @@ WHISPER_AUDIO_SAMPLE_RATE = 16000
 WHISPER_AUDIO_CHANNELS = 1
 PCM_INT16_SAMPLE_WIDTH = 2
 PCM_INT16_SCALE = 32768.0
-FFMPEG_DEFAULT_CRF = 20
-FFMPEG_DEFAULT_PRESET = "medium"
-FFMPEG_COMPRESS_PRESET = "fast"
+FFMPEG_DEFAULT_CRF = 23
+FFMPEG_DEFAULT_PRESET = "veryfast"
+FFMPEG_COMPRESS_PRESET = "veryfast"
+FFMPEG_FALLBACK_PRESET = "ultrafast"
+FFMPEG_FALLBACK_CRF = 26
+FFMPEG_ALLOWED_PRESETS = (
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+)
+DEFAULT_FFMPEG_THREADS = 2
+FFMPEG_FILTER_THREADS = 1
+FFMPEG_MAX_MUXING_QUEUE_SIZE = 1024
+FFMPEG_MAX_SHORT_SIDE_PX = 1080
+FFMPEG_FALLBACK_MAX_SHORT_SIDE_PX = 720
+FFMPEG_PROGRESS_PERIOD_SEC = 1
+FFMPEG_PROGRESS_MIN_ADVANCE_SEC = 0.1
+MICROSECONDS_PER_SECOND = 1_000_000.0
 FFMPEG_AUDIO_BITRATE = "128k"
 FFMPEG_COMPRESS_AUDIO_KBPS = 96
 FFMPEG_LOW_COMPRESS_AUDIO_KBPS = 64
@@ -98,7 +117,13 @@ FFMPEG_DOWNSCALE_MAX_HEIGHT = 720
 FFMPEG_BITRATE_SAFETY_FACTOR = 0.90
 FFMPEG_MAXRATE_MULTIPLIER = 1.2
 FFMPEG_BUFSIZE_MULTIPLIER = 2
-FFMPEG_TIMEOUT_SEC = 900
+FFMPEG_EXTRACT_TIMEOUT_SEC = 120
+DEFAULT_RENDER_STALL_TIMEOUT_SEC = 90
+DEFAULT_RENDER_MAX_TIMEOUT_SEC = 300
+RENDER_TIMEOUT_PER_VIDEO_SEC = 6
+RENDER_TIMEOUT_BASE_OVERHEAD_SEC = 60
+TELEGRAM_UPLOAD_TIMEOUT_SEC = 180
+TELEGRAM_UPLOAD_WAIT_BUFFER_SEC = 15
 FFPROBE_TIMEOUT_SEC = 30
 YTDLP_PROBE_TIMEOUT_SEC = 45
 YTDLP_DOWNLOAD_TIMEOUT_SEC = 300
@@ -185,7 +210,7 @@ OOM_EXIT_CODES = (-9, 137)
 STT_WORKER_CLI_ARGC = 3
 MAX_PROGRESS_PERCENT_RUNNING = 99
 DEFAULT_MAX_CONCURRENT_STT = 1
-DEFAULT_MAX_CONCURRENT_RENDERS = 2
+DEFAULT_MAX_CONCURRENT_RENDERS = 1
 TEMP_DIR_TTL_SECONDS = 6 * SECONDS_PER_HOUR
 CLEANUP_INTERVAL_SECONDS = 30 * SECONDS_PER_MINUTE
 SESSION_ID_HEX_LENGTH = 12
@@ -270,6 +295,10 @@ class BotConfig:
     stt_model_load_timeout_sec: int
     stt_stall_timeout_sec: int
     stt_max_timeout_sec: int
+    ffmpeg_threads: int
+    ffmpeg_preset: str
+    render_stall_timeout_sec: int
+    render_max_timeout_sec: int
     max_free_duration_sec: int
     max_url_download_mb: int
     max_concurrent_stt: int
@@ -369,6 +398,11 @@ def load_config() -> BotConfig:
     models_dir = Path(os.getenv("WHISPER_MODELS_DIR", "/app/models")).expanduser()
     api_base = os.getenv("TELEGRAM_API_BASE_URL", "").strip() or None
     default_threads = min(DEFAULT_WHISPER_CPU_THREADS, os.cpu_count() or 2)
+    default_ffmpeg_threads = min(DEFAULT_FFMPEG_THREADS, os.cpu_count() or 2)
+    raw_preset = os.getenv("FFMPEG_PRESET", FFMPEG_DEFAULT_PRESET).strip().lower()
+    ffmpeg_preset = (
+        raw_preset if raw_preset in FFMPEG_ALLOWED_PRESETS else FFMPEG_DEFAULT_PRESET
+    )
 
     return BotConfig(
         bot_token=bot_token,
@@ -393,6 +427,14 @@ def load_config() -> BotConfig:
         ),
         stt_max_timeout_sec=parse_int_env(
             "STT_MAX_TIMEOUT_SECONDS", DEFAULT_STT_MAX_TIMEOUT_SEC
+        ),
+        ffmpeg_threads=parse_int_env("FFMPEG_THREADS", default_ffmpeg_threads),
+        ffmpeg_preset=ffmpeg_preset,
+        render_stall_timeout_sec=parse_int_env(
+            "RENDER_STALL_TIMEOUT_SECONDS", DEFAULT_RENDER_STALL_TIMEOUT_SEC
+        ),
+        render_max_timeout_sec=parse_int_env(
+            "RENDER_MAX_TIMEOUT_SECONDS", DEFAULT_RENDER_MAX_TIMEOUT_SEC
         ),
         max_free_duration_sec=parse_int_env(
             "MAX_FREE_DURATION_SECONDS", DEFAULT_MAX_FREE_DURATION_SEC
@@ -1146,6 +1188,24 @@ class ProcessCancelledError(RuntimeError):
     """Исключение при принудительной отмене фонового процесса пользователем."""
 
 
+class WorkerOomError(RuntimeError):
+    """Исключение при аварийном завершении подпроцесса (STT/FFmpeg) из-за нехватки RAM."""
+
+
+class RenderStallError(TimeoutError):
+    """Исключение при зависании FFmpeg без продвижения по кадрам или времени видео."""
+
+
+def read_stderr_tail(stderr_path: Path) -> str:
+    """Безопасно читает хвост лога ошибок подпроцесса для диагностики."""
+    if not stderr_path.exists():
+        return ""
+    with suppress(OSError):
+        raw = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        return raw[-STDERR_TAIL_MAX_CHARS:]
+    return ""
+
+
 @dataclass
 class ActiveProcessEntry:
     """Запись о выполняющемся подпроцессе пользователя для мгновенной отмены."""
@@ -1339,6 +1399,7 @@ async def probe_media(video_path: Path) -> MediaInfo:
 async def extract_audio(
     video_path: Path,
     audio_path: Path,
+    ffmpeg_threads: int = DEFAULT_FFMPEG_THREADS,
     user_id: int | None = None,
     active_processes: dict[int, ActiveProcessEntry] | None = None,
 ) -> Path:
@@ -1347,6 +1408,12 @@ async def extract_audio(
         [
             "ffmpeg",
             "-y",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            str(max(1, ffmpeg_threads)),
             "-i",
             str(video_path),
             "-vn",
@@ -1358,7 +1425,7 @@ async def extract_audio(
             "pcm_s16le",
             str(audio_path),
         ],
-        timeout_sec=FFMPEG_TIMEOUT_SEC,
+        timeout_sec=FFMPEG_EXTRACT_TIMEOUT_SEC,
         user_id=user_id,
         active_processes=active_processes,
     )
@@ -1450,15 +1517,252 @@ async def download_url_media(
     return downloaded
 
 
+def compute_render_dimensions(
+    width: int,
+    height: int,
+    max_short_side: int,
+) -> tuple[int, int]:
+    """Вычисляет чётные размеры выходного видео с ограничением меньшей стороны."""
+    even_w = max(2, width - (width % 2))
+    even_h = max(2, height - (height % 2))
+    short_side = min(even_w, even_h)
+    if short_side <= max_short_side:
+        return even_w, even_h
+
+    ratio = max_short_side / float(short_side)
+    scaled_w = max(2, int(round((even_w * ratio) / 2.0)) * 2)
+    scaled_h = max(2, int(round((even_h * ratio) / 2.0)) * 2)
+    return scaled_w, scaled_h
+
+
+def parse_ffmpeg_time_sec(key: str, raw_value: str) -> float | None:
+    """Разбирает текущее время рендера из строк вывода FFmpeg (-progress pipe:1)."""
+    val = raw_value.strip()
+    if not val or val.upper() == "N/A":
+        return None
+    if key in ("out_time_us", "out_time_ms"):
+        with suppress(ValueError):
+            parsed = int(val)
+            if parsed >= 0:
+                return parsed / MICROSECONDS_PER_SECOND
+        return None
+    if key == "out_time":
+        parts = val.split(":")
+        if len(parts) == 3:
+            with suppress(ValueError):
+                hours, mins, secs = int(parts[0]), int(parts[1]), float(parts[2])
+                total = hours * SECONDS_PER_HOUR + mins * SECONDS_PER_MINUTE + secs
+                if total >= 0:
+                    return total
+    return None
+
+
+async def run_ffmpeg_with_progress(
+    ffmpeg_args: list[str],
+    total_duration_sec: float,
+    stage: str,
+    stderr_log_path: Path,
+    stall_timeout_sec: int,
+    max_timeout_sec: int,
+    cwd: Path | None = None,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> None:
+    """Запускает FFmpeg с живым прогрессом (-progress pipe:1), watchdog и защитой от OOM."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-stats_period",
+        str(FFMPEG_PROGRESS_PERIOD_SEC),
+        *ffmpeg_args,
+    ]
+
+    async def notify_progress(payload: dict[str, Any]) -> None:
+        if on_progress is None:
+            return
+        with suppress(Exception):
+            await asyncio.wait_for(
+                on_progress(payload), timeout=TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC
+            )
+
+    stderr_handle = stderr_log_path.open("wb")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr_handle,
+            cwd=str(cwd) if cwd else None,
+            limit=WORKER_STDOUT_LINE_LIMIT,
+        )
+    except Exception:
+        stderr_handle.close()
+        raise
+
+    entry = register_user_process(active_processes, user_id, proc)
+    started_at = time.monotonic()
+    last_progress_at = started_at
+    last_processed_sec = 0.0
+    last_frame = 0
+    last_percent = 0
+    last_speed = ""
+    pending_time_sec = 0.0
+    pending_frame = 0
+
+    logger.info(
+        "FFmpeg старт | stage=%s | user=%s | dur=%.1fс | stall=%dс | max=%dс",
+        stage,
+        user_id,
+        total_duration_sec,
+        stall_timeout_sec,
+        max_timeout_sec,
+    )
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if entry.cancelled:
+                raise ProcessCancelledError("Рендеринг отменён пользователем")
+
+            now = time.monotonic()
+            elapsed_sec = now - started_at
+            if elapsed_sec > max_timeout_sec:
+                await terminate_process(proc)
+                raise TimeoutError(
+                    f"Превышено максимальное время рендеринга ({max_timeout_sec} сек) — "
+                    "процесс остановлен."
+                )
+
+            if (now - last_progress_at) > stall_timeout_sec:
+                await terminate_process(proc)
+                raise RenderStallError(
+                    f"Рендеринг видео завис на {last_processed_sec:.0f} сек "
+                    f"(нет продвижения более {stall_timeout_sec} сек) "
+                    "и был принудительно остановлен."
+                )
+
+            try:
+                raw_line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=WATCHDOG_POLL_INTERVAL_SEC
+                )
+            except asyncio.TimeoutError:
+                await notify_progress(
+                    {
+                        "stage": stage,
+                        "percent": last_percent,
+                        "processed_sec": last_processed_sec,
+                        "total_sec": total_duration_sec,
+                        "speed": last_speed,
+                        "elapsed_sec": time.monotonic() - started_at,
+                    }
+                )
+                continue
+
+            if not raw_line:
+                break
+
+            decoded = raw_line.decode("utf-8", errors="replace").strip()
+            if "=" not in decoded:
+                continue
+
+            key, raw_val = decoded.split("=", 1)
+            key = key.strip()
+            raw_val = raw_val.strip()
+
+            if key == "frame":
+                with suppress(ValueError):
+                    parsed_frame = int(raw_val)
+                    if parsed_frame > pending_frame:
+                        pending_frame = parsed_frame
+            elif key == "speed":
+                if raw_val and raw_val.upper() != "N/A":
+                    last_speed = raw_val
+            elif key in ("out_time_us", "out_time_ms", "out_time"):
+                parsed_sec = parse_ffmpeg_time_sec(key, raw_val)
+                if parsed_sec is not None and parsed_sec > pending_time_sec:
+                    pending_time_sec = parsed_sec
+            elif key == "progress" and raw_val in ("continue", "end"):
+                now = time.monotonic()
+                time_advanced = (
+                    pending_time_sec
+                    > last_processed_sec + FFMPEG_PROGRESS_MIN_ADVANCE_SEC
+                )
+                frame_advanced = pending_frame > last_frame
+                if time_advanced or frame_advanced:
+                    last_progress_at = now
+                    last_processed_sec = max(last_processed_sec, pending_time_sec)
+                    last_frame = max(last_frame, pending_frame)
+                    if total_duration_sec > 0:
+                        clamped = min(total_duration_sec, last_processed_sec)
+                        last_percent = min(
+                            MAX_PROGRESS_PERCENT_RUNNING,
+                            int((clamped / total_duration_sec) * PERCENT_MULTIPLIER),
+                        )
+
+                await notify_progress(
+                    {
+                        "stage": stage,
+                        "percent": last_percent,
+                        "processed_sec": round(
+                            min(total_duration_sec, last_processed_sec)
+                            if total_duration_sec > 0
+                            else last_processed_sec,
+                            1,
+                        ),
+                        "total_sec": round(total_duration_sec, 1),
+                        "speed": last_speed,
+                        "elapsed_sec": now - started_at,
+                    }
+                )
+
+        await proc.wait()
+    finally:
+        stderr_handle.close()
+        unregister_user_process(active_processes, user_id, entry)
+
+    if entry.cancelled:
+        raise ProcessCancelledError("Рендеринг отменён пользователем")
+
+    elapsed_total = time.monotonic() - started_at
+    logger.info(
+        "FFmpeg завершён | stage=%s | user=%s | код=%s | кадров=%d | время=%.1fс",
+        stage,
+        user_id,
+        proc.returncode,
+        last_frame,
+        elapsed_total,
+    )
+
+    if proc.returncode != 0:
+        stderr_tail = read_stderr_tail(stderr_log_path)
+        if stderr_tail:
+            logger.error("FFmpeg stderr (код %s): %s", proc.returncode, stderr_tail)
+        if proc.returncode in OOM_EXIT_CODES:
+            raise WorkerOomError(
+                "Не хватило оперативной памяти (RAM) для рендеринга видео в FFmpeg"
+            )
+        detail = stderr_tail or f"код возврата {proc.returncode}"
+        raise RuntimeError(f"Ошибка FFmpeg (код {proc.returncode}): {detail}")
+
+
 async def compress_video(
     input_path: Path,
     output_path: Path,
     duration_sec: float,
     target_bytes: int,
+    config: BotConfig,
     user_id: int | None = None,
     active_processes: dict[int, ActiveProcessEntry] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> Path:
-    """Сжимает готовое видео под целевой лимит размера для отправки в Telegram."""
+    """Сжимает готовое видео под целевой лимит размера с контролем прогресса и таймаута."""
     safe_duration = max(1.0, duration_sec)
     total_kbps = int(
         (target_bytes * BITS_PER_BYTE)
@@ -1480,14 +1784,28 @@ async def compress_video(
             "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         ]
 
-    await run_command(
-        [
-            "ffmpeg",
-            "-y",
+    total_budget_sec = max(
+        config.render_max_timeout_sec,
+        int(safe_duration * RENDER_TIMEOUT_PER_VIDEO_SEC)
+        + RENDER_TIMEOUT_BASE_OVERHEAD_SEC,
+    )
+
+    await run_ffmpeg_with_progress(
+        ffmpeg_args=[
+            "-threads",
+            str(max(1, config.ffmpeg_threads)),
+            "-filter_threads",
+            str(FFMPEG_FILTER_THREADS),
             "-i",
-            str(input_path),
+            str(input_path.resolve()),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
             "-vf",
             ",".join(vf_parts),
+            "-fps_mode",
+            "vfr",
             "-c:v",
             "libx264",
             "-preset",
@@ -1504,13 +1822,20 @@ async def compress_video(
             "aac",
             "-b:a",
             f"{audio_kbps}k",
+            "-max_muxing_queue_size",
+            str(FFMPEG_MAX_MUXING_QUEUE_SIZE),
             "-movflags",
             "+faststart",
-            str(output_path),
+            str(output_path.resolve()),
         ],
-        timeout_sec=FFMPEG_TIMEOUT_SEC,
+        total_duration_sec=duration_sec,
+        stage="compressing",
+        stderr_log_path=output_path.parent / "ffmpeg_compress.stderr.log",
+        stall_timeout_sec=config.render_stall_timeout_sec,
+        max_timeout_sec=total_budget_sec,
         user_id=user_id,
         active_processes=active_processes,
+        on_progress=on_progress,
     )
     return output_path
 
@@ -1521,45 +1846,126 @@ async def render_subtitles(
     output_path: Path,
     media_info: MediaInfo,
     max_upload_bytes: int,
+    config: BotConfig,
     user_id: int | None = None,
     active_processes: dict[int, ActiveProcessEntry] | None = None,
-) -> tuple[Path, bool]:
-    """Вшивает ASS-субтитры в видео через FFmpeg и при необходимости сжимает итог."""
-    # Запускаем FFmpeg с cwd в папке ASS-файла, чтобы избежать проблем экранирования пути
-    video_filter = f"scale=trunc(iw/2)*2:trunc(ih/2)*2,ass={ass_path.name}"
-
-    await run_command(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(video_path.resolve()),
-            "-vf",
-            video_filter,
-            "-c:v",
-            "libx264",
-            "-preset",
-            FFMPEG_DEFAULT_PRESET,
-            "-crf",
-            str(FFMPEG_DEFAULT_CRF),
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            FFMPEG_AUDIO_BITRATE,
-            "-movflags",
-            "+faststart",
-            str(output_path.resolve()),
-        ],
-        timeout_sec=FFMPEG_TIMEOUT_SEC,
-        cwd=ass_path.parent,
-        user_id=user_id,
-        active_processes=active_processes,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> tuple[Path, bool, int, int]:
+    """Вшивает ASS-субтитры через FFmpeg с живым прогрессом, watchdog и автооткатом при OOM/зависании."""
+    total_budget_sec = max(
+        config.render_max_timeout_sec,
+        int(max(1.0, media_info.duration_sec) * RENDER_TIMEOUT_PER_VIDEO_SEC)
+        + RENDER_TIMEOUT_BASE_OVERHEAD_SEC,
     )
 
+    attempts = [
+        (
+            config.ffmpeg_preset,
+            FFMPEG_DEFAULT_CRF,
+            max(1, config.ffmpeg_threads),
+            FFMPEG_MAX_SHORT_SIDE_PX,
+            False,
+        ),
+        (
+            FFMPEG_FALLBACK_PRESET,
+            FFMPEG_FALLBACK_CRF,
+            1,
+            FFMPEG_FALLBACK_MAX_SHORT_SIDE_PX,
+            True,
+        ),
+    ]
+
+    target_w, target_h = compute_render_dimensions(
+        media_info.width, media_info.height, FFMPEG_MAX_SHORT_SIDE_PX
+    )
+
+    for preset, crf, threads, max_short_side, is_fallback in attempts:
+        with suppress(OSError):
+            output_path.unlink()
+
+        target_w, target_h = compute_render_dimensions(
+            media_info.width, media_info.height, max_short_side
+        )
+        # Запускаем FFmpeg с cwd в папке ASS-файла, чтобы избежать проблем экранирования пути;
+        # выражение scale сохраняет исходные пропорции и ограничивает меньшую сторону без растяжения.
+        scale_expr = (
+            f"scale='if(lte(iw,ih),min(iw,{max_short_side}),-2)':"
+            f"'if(lte(iw,ih),-2,min(ih,{max_short_side}))',"
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        )
+        video_filter = f"{scale_expr},ass={ass_path.name}"
+
+        try:
+            await run_ffmpeg_with_progress(
+                ffmpeg_args=[
+                    "-threads",
+                    str(threads),
+                    "-filter_threads",
+                    str(FFMPEG_FILTER_THREADS),
+                    "-i",
+                    str(video_path.resolve()),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0?",
+                    "-vf",
+                    video_filter,
+                    "-fps_mode",
+                    "vfr",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    preset,
+                    "-crf",
+                    str(crf),
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    FFMPEG_AUDIO_BITRATE,
+                    "-max_muxing_queue_size",
+                    str(FFMPEG_MAX_MUXING_QUEUE_SIZE),
+                    "-movflags",
+                    "+faststart",
+                    str(output_path.resolve()),
+                ],
+                total_duration_sec=media_info.duration_sec,
+                stage="rendering",
+                stderr_log_path=output_path.parent / "ffmpeg_render.stderr.log",
+                stall_timeout_sec=config.render_stall_timeout_sec,
+                max_timeout_sec=total_budget_sec,
+                cwd=ass_path.parent,
+                user_id=user_id,
+                active_processes=active_processes,
+                on_progress=on_progress,
+            )
+            break
+        except (WorkerOomError, RenderStallError) as exc:
+            if is_fallback:
+                raise
+            reason = "oom" if isinstance(exc, WorkerOomError) else "stall"
+            logger.warning(
+                "Рендеринг прерван (%s) при preset=%s threads=%d — перезапуск в облегчённом режиме",
+                reason,
+                preset,
+                threads,
+            )
+            if on_progress is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        on_progress(
+                            {
+                                "stage": "render_fallback",
+                                "reason": reason,
+                                "force_edit": True,
+                            }
+                        ),
+                        timeout=TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC,
+                    )
+
     if output_path.stat().st_size <= max_upload_bytes:
-        return output_path, False
+        return output_path, False, target_w, target_h
 
     compressed_path = output_path.with_name("rendered_compressed.mp4")
     await compress_video(
@@ -1567,10 +1973,16 @@ async def render_subtitles(
         output_path=compressed_path,
         duration_sec=media_info.duration_sec,
         target_bytes=max_upload_bytes,
+        config=config,
         user_id=user_id,
         active_processes=active_processes,
+        on_progress=on_progress,
     )
-    return compressed_path, True
+    out_w, out_h = target_w, target_h
+    with suppress(Exception):
+        compressed_info = await probe_media(compressed_path)
+        out_w, out_h = compressed_info.width, compressed_info.height
+    return compressed_path, True, out_w, out_h
 
 
 # =============================================================================
@@ -1638,10 +2050,6 @@ def load_pcm_audio(audio_path: Path) -> np.ndarray:
     if channels > WHISPER_AUDIO_CHANNELS:
         samples = samples.reshape(-1, channels).mean(axis=1).astype(np.float32)
     return np.ascontiguousarray(samples, dtype=np.float32)
-
-
-class WorkerOomError(RuntimeError):
-    """Исключение при аварийном завершении подпроцесса STT из-за нехватки RAM."""
 
 
 class WorkerStallError(TimeoutError):
@@ -1896,6 +2304,10 @@ def run_stt_worker_cli(request_path: Path) -> int:
             stt_model_load_timeout_sec=DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC,
             stt_stall_timeout_sec=DEFAULT_STT_STALL_TIMEOUT_SEC,
             stt_max_timeout_sec=DEFAULT_STT_MAX_TIMEOUT_SEC,
+            ffmpeg_threads=DEFAULT_FFMPEG_THREADS,
+            ffmpeg_preset=FFMPEG_DEFAULT_PRESET,
+            render_stall_timeout_sec=DEFAULT_RENDER_STALL_TIMEOUT_SEC,
+            render_max_timeout_sec=DEFAULT_RENDER_MAX_TIMEOUT_SEC,
             max_free_duration_sec=DEFAULT_MAX_FREE_DURATION_SEC,
             max_url_download_mb=DEFAULT_MAX_URL_DOWNLOAD_MB,
             max_concurrent_stt=DEFAULT_MAX_CONCURRENT_STT,
@@ -1944,16 +2356,6 @@ def build_worker_env(config: BotConfig) -> dict[str, str]:
     env["MKL_NUM_THREADS"] = threads_str
     env["PYTHONUNBUFFERED"] = "1"
     return env
-
-
-def read_stderr_tail(stderr_path: Path) -> str:
-    """Безопасно читает хвост лога ошибок подпроцесса для диагностики."""
-    if not stderr_path.exists():
-        return ""
-    with suppress(OSError):
-        raw = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-        return raw[-STDERR_TAIL_MAX_CHARS:]
-    return ""
 
 
 async def run_stt_attempt(
@@ -3286,6 +3688,81 @@ def format_stt_progress_text(
     )
 
 
+def format_render_progress_text(
+    style_name: str,
+    pos_name: str,
+    payload: dict[str, Any],
+) -> str:
+    """Форматирует живой статус этапов вшивания субтитров, сжатия и отправки видео."""
+    stage = str(payload.get("stage", "rendering"))
+    elapsed_sec = float(payload.get("elapsed_sec", 0.0))
+    elapsed_txt = format_duration_human(elapsed_sec)
+    safe_style = html.escape(style_name)
+    safe_pos = html.escape(pos_name)
+    header = (
+        f"• Стиль: <b>{safe_style}</b>\n"
+        f"• Расположение: <b>{safe_pos}</b>"
+    )
+
+    if stage == "render_fallback":
+        reason = str(payload.get("reason", "stall"))
+        reason_text = (
+            "Не хватило оперативной памяти (RAM)"
+            if reason == "oom"
+            else "Рендеринг затянулся или завис"
+        )
+        return (
+            f"⚠️ {reason_text} при обычном вшивании.\n"
+            f"{header}\n\n"
+            f"⚡ Автоматически перезапускаю в облегчённом режиме "
+            f"(<code>{FFMPEG_FALLBACK_PRESET}</code>, до {FFMPEG_FALLBACK_MAX_SHORT_SIDE_PX}p)…"
+        )
+
+    if stage == "compressing":
+        percent = int(payload.get("percent", 0))
+        processed = float(payload.get("processed_sec", 0.0))
+        total = float(payload.get("total_sec", 0.0))
+        if total > 0 and processed > 0:
+            return (
+                f"📦 Сжимаю видео под лимит Telegram… <b>{percent}%</b>\n"
+                f"{header}\n\n"
+                f"📊 Обработано: <b>{processed:.0f} / {total:.0f} сек</b> · "
+                f"прошло <b>{elapsed_txt}</b>"
+            )
+        return (
+            f"📦 Сжимаю видео под лимит Telegram…\n"
+            f"{header}\n\n"
+            f"⏱ Прошло: <b>{elapsed_txt}</b>"
+        )
+
+    if stage == "uploading":
+        size_mb = float(payload.get("size_mb", 0.0))
+        size_note = f" ({size_mb:.1f} МБ)" if size_mb > 0 else ""
+        return (
+            f"📤 Субтитры вшиты! Отправляю видео в Telegram{size_note}…\n"
+            f"{header}"
+        )
+
+    percent = int(payload.get("percent", 0))
+    processed = float(payload.get("processed_sec", 0.0))
+    total = float(payload.get("total_sec", 0.0))
+    speed = str(payload.get("speed") or "").strip()
+    speed_part = f" · ⚡ <b>{html.escape(speed)}</b>" if speed else ""
+
+    if total > 0 and processed > 0:
+        return (
+            f"🎬 Вшиваю субтитры… <b>{percent}%</b>\n"
+            f"{header}\n\n"
+            f"📊 Обработано: <b>{processed:.0f} / {total:.0f} сек</b>"
+            f"{speed_part} · прошло <b>{elapsed_txt}</b>"
+        )
+    return (
+        f"🎬 Вшиваю субтитры…\n"
+        f"{header}\n\n"
+        f"⏳ Кодирую видео… прошло <b>{elapsed_txt}</b>"
+    )
+
+
 async def deliver_status_message(
     message: Message,
     text: str,
@@ -3824,6 +4301,7 @@ async def handle_language_callback(
         await extract_audio(
             video_path,
             audio_path,
+            ffmpeg_threads=config.ffmpeg_threads,
             user_id=user_id,
             active_processes=active_processes,
         )
@@ -4106,15 +4584,19 @@ async def handle_position_callback(
 
     style_preset = get_style_preset(style_key)
     pos_preset = get_position_preset(position_key)
+    style_name = str(style_preset["name"])
+    pos_name = str(pos_preset["name"])
     await state.set_state(SubtitleFlow.rendering)
     await callback.answer()
 
-    await callback.message.edit_text(
-        f"🎬 Вшиваю субтитры…\n"
-        f"• Стиль: <b>{style_preset['name']}</b>\n"
-        f"• Расположение: <b>{pos_preset['name']}</b>\n\n"
-        "⏳ Идёт рендеринг видео, скоро отправлю готовый файл.",
+    initial_text = format_render_progress_text(
+        style_name, pos_name, {"stage": "rendering", "elapsed_sec": 0.0}
+    )
+    await deliver_status_message(
+        callback.message,
+        initial_text,
         reply_markup=build_processing_keyboard(),
+        fallback_send=False,
     )
 
     video_width = int(data.get("video_width", ASS_PLAYRES_FALLBACK_WIDTH))
@@ -4130,6 +4612,27 @@ async def handle_position_callback(
     started_at = time.monotonic()
     ass_path = session_dir / "subtitles.ass"
     raw_output_path = session_dir / "rendered.mp4"
+    next_allowed_edit_at = time.monotonic() + PROGRESS_EDIT_INTERVAL_SEC
+    last_rendered_text = initial_text
+
+    async def update_render_progress(payload: dict[str, Any]) -> None:
+        nonlocal next_allowed_edit_at, last_rendered_text
+        now = time.monotonic()
+        force_edit = bool(payload.get("force_edit", False))
+        if not force_edit and now < next_allowed_edit_at:
+            return
+        new_text = format_render_progress_text(style_name, pos_name, payload)
+        if new_text == last_rendered_text:
+            return
+        delivered, backoff = await deliver_status_message(
+            callback.message,
+            new_text,
+            reply_markup=build_processing_keyboard(),
+            fallback_send=False,
+        )
+        if delivered:
+            last_rendered_text = new_text
+        next_allowed_edit_at = time.monotonic() + max(PROGRESS_EDIT_INTERVAL_SEC, backoff)
 
     acquired = False
     try:
@@ -4155,16 +4658,29 @@ async def handle_position_callback(
         if await state.get_state() != SubtitleFlow.rendering.state:
             return
 
-        final_video_path, was_compressed = await render_subtitles(
+        final_video_path, was_compressed, out_width, out_height = await render_subtitles(
             video_path=video_path,
             ass_path=ass_path,
             output_path=raw_output_path,
             media_info=media_info,
             max_upload_bytes=config.max_tg_upload_bytes,
+            config=config,
             user_id=user_id,
             active_processes=active_processes,
+            on_progress=update_render_progress,
         )
     except ProcessCancelledError:
+        return
+    except TimeoutError as exc:
+        logger.warning("Таймаут/зависание рендеринга для job_id=%s: %s", job_id, exc)
+        if job_id:
+            await mark_job_failed(config.db_path, job_id)
+        await reset_user_session(state, config)
+        await deliver_status_message(
+            callback.message,
+            f"⏱ {html.escape(str(exc))}",
+            fallback_send=True,
+        )
         return
     except Exception as exc:
         logger.exception("Ошибка рендеринга для job_id=%s", job_id)
@@ -4200,27 +4716,53 @@ async def handle_position_callback(
         else ""
     )
 
+    final_size_mb = final_video_path.stat().st_size / BYTES_PER_MEGABYTE
+    await deliver_status_message(
+        callback.message,
+        format_render_progress_text(
+            style_name,
+            pos_name,
+            {"stage": "uploading", "size_mb": final_size_mb},
+        ),
+        reply_markup=None,
+        fallback_send=False,
+    )
+
     try:
-        await callback.message.answer_video(
-            video=FSInputFile(final_video_path, filename="video_subtitled.mp4"),
-            width=video_width - (video_width % 2),
-            height=video_height - (video_height % 2),
-            duration=max(1, int(round(media_info.duration_sec))),
-            supports_streaming=True,
-            caption=(
-                f"✅ <b>Готово!</b>\n"
-                f"🎨 Стиль: <b>{style_preset['name']}</b> · "
-                f"📍 <b>{pos_preset['name']}</b>\n"
-                f"⏱ Вшито за <b>{render_elapsed:.1f} сек</b>{compress_note}"
+        await asyncio.wait_for(
+            callback.message.answer_video(
+                video=FSInputFile(final_video_path, filename="video_subtitled.mp4"),
+                width=max(2, out_width - (out_width % 2)),
+                height=max(2, out_height - (out_height % 2)),
+                duration=max(1, int(round(media_info.duration_sec))),
+                supports_streaming=True,
+                request_timeout=TELEGRAM_UPLOAD_TIMEOUT_SEC,
+                caption=(
+                    f"✅ <b>Готово!</b>\n"
+                    f"🎨 Стиль: <b>{style_name}</b> · "
+                    f"📍 <b>{pos_name}</b>\n"
+                    f"⏱ Вшито за <b>{render_elapsed:.1f} сек</b>{compress_note}"
+                ),
             ),
+            timeout=TELEGRAM_UPLOAD_TIMEOUT_SEC + TELEGRAM_UPLOAD_WAIT_BUFFER_SEC,
         )
         with suppress(Exception):
             await callback.message.delete()
+    except asyncio.TimeoutError:
+        logger.warning("Таймаут отправки готового видео в Telegram для job_id=%s", job_id)
+        await deliver_status_message(
+            callback.message,
+            "⏱ Субтитры вшиты, но отправка видео в Telegram превысила таймаут "
+            f"({TELEGRAM_UPLOAD_TIMEOUT_SEC} сек). Попробуйте повторить позже.",
+            fallback_send=True,
+        )
     except Exception as exc:
         logger.exception("Ошибка отправки готового видео для job_id=%s", job_id)
-        await callback.message.edit_text(
+        await deliver_status_message(
+            callback.message,
             "❌ Субтитры вшиты, но не удалось отправить видео в Telegram: "
-            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
+            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}",
+            fallback_send=True,
         )
     finally:
         await reset_user_session(state, config)
@@ -4655,12 +5197,17 @@ async def run_bot() -> None:
     cleanup_task = asyncio.create_task(run_cleanup_scheduler(config.temp_dir))
 
     logger.info(
-        "Бот запущен | модель=%s (%s/%s, beam=%d, threads=%d) | админов=%d | лимит=%d сек",
+        "Бот запущен | модель=%s (%s/%s, beam=%d, threads=%d) | "
+        "ffmpeg=%s (threads=%d, stall=%dс, max=%dс) | админов=%d | лимит=%d сек",
         config.whisper_model,
         config.whisper_device,
         config.whisper_compute_type,
         config.whisper_beam_size,
         config.whisper_cpu_threads,
+        config.ffmpeg_preset,
+        config.ffmpeg_threads,
+        config.render_stall_timeout_sec,
+        config.render_max_timeout_sec,
         len(config.admin_ids),
         config.max_free_duration_sec,
     )
