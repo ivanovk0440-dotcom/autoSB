@@ -284,6 +284,12 @@ def parse_admin_ids(raw_value: str) -> frozenset[int]:
     return frozenset(result)
 
 
+def ensure_directory(path: Path) -> None:
+    """Создаёт директорию при её отсутствии, не вызывая mkdir на готовых томах."""
+    if not path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+
+
 def load_config() -> BotConfig:
     """Загружает и валидирует конфигурацию бота из переменных окружения."""
     # Опционально подхватывает локальный .env, не перезаписывая системные переменные окружения
@@ -580,7 +586,7 @@ def format_utc_now() -> str:
 
 async def open_database(db_path: Path) -> aiosqlite.Connection:
     """Открывает соединение с SQLite и включает WAL-режим и внешние ключи."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_directory(db_path.parent)
     conn = await aiosqlite.connect(db_path)
     conn.row_factory = aiosqlite.Row
     await conn.execute("PRAGMA journal_mode=WAL;")
@@ -1433,7 +1439,7 @@ def load_whisper_model(config: BotConfig) -> WhisperModel:
     """Лениво загружает и кеширует локальную модель faster-whisper."""
     global _WHISPER_MODEL_CACHE
     if _WHISPER_MODEL_CACHE is None:
-        config.models_dir.mkdir(parents=True, exist_ok=True)
+        ensure_directory(config.models_dir)
         logger.info(
             "Загрузка модели faster-whisper: model=%s device=%s compute=%s",
             config.whisper_model,
@@ -3720,8 +3726,8 @@ async def run_bot() -> None:
     config = load_config()
     verify_ffmpeg_binaries()
 
-    config.temp_dir.mkdir(parents=True, exist_ok=True)
-    config.models_dir.mkdir(parents=True, exist_ok=True)
+    ensure_directory(config.temp_dir)
+    ensure_directory(config.models_dir)
     await init_database(config.db_path)
 
     removed_at_start = purge_stale_dirs(config.temp_dir)
