@@ -1,4 +1,4 @@
-"""
+"""Telegram-бот для автоматического создания и вшивания субтитров в видео.
 
 Весь код организован в едином файле с линейной навигацией по секциям.
 
@@ -146,11 +146,22 @@ ASS_BORDER_STYLE_BOX = 3
 ROTATION_RIGHT_ANGLES = (90, 270)
 
 # --- Параметры Whisper, защиты от зависаний, очередей, очистки и интерфейса ---
-DEFAULT_WHISPER_MODEL = "small"
+DEFAULT_WHISPER_MODEL = "base"
 DEFAULT_WHISPER_DEVICE = "cpu"
 DEFAULT_WHISPER_COMPUTE_TYPE = "int8"
 DEFAULT_WHISPER_BEAM_SIZE = 2
-DEFAULT_WHISPER_CPU_THREADS = 4
+DEFAULT_WHISPER_CPU_THREADS = 2
+WHISPER_NUM_WORKERS = 1
+WHISPER_OOM_FALLBACK_BEAM_SIZE = 1
+WHISPER_OOM_FALLBACK_ORDER = (
+    "large-v3",
+    "large-v3-turbo",
+    "medium",
+    "small",
+    "base",
+    "tiny",
+)
+GLIBC_MALLOC_ARENA_MAX = "2"
 DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC = 300
 DEFAULT_STT_STALL_TIMEOUT_SEC = 120
 DEFAULT_STT_MAX_TIMEOUT_SEC = 600
@@ -276,12 +287,14 @@ class BotConfig:
 
 
 def configure_runtime_env(cpu_threads: int = DEFAULT_WHISPER_CPU_THREADS) -> None:
-    """Задаёт безопасные переменные HuggingFace и OpenMP до импорта ML-библиотек."""
+    """Задаёт безопасные переменные HuggingFace, glibc и OpenMP до импорта ML-библиотек."""
     # Отключаем Xet-протокол HF, который часто зависает в Docker без IPv6
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", HF_DOWNLOAD_TIMEOUT_ENV_DEFAULT)
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", HF_ETAG_TIMEOUT_ENV_DEFAULT)
+    # Ограничиваем арены malloc glibc, чтобы CTranslate2/ONNX не раздували RAM
+    os.environ.setdefault("MALLOC_ARENA_MAX", GLIBC_MALLOC_ARENA_MAX)
     threads_str = str(max(1, cpu_threads))
     os.environ.setdefault("OMP_NUM_THREADS", threads_str)
     os.environ.setdefault("OPENBLAS_NUM_THREADS", threads_str)
@@ -1616,6 +1629,21 @@ def load_pcm_audio(audio_path: Path) -> np.ndarray:
     return np.ascontiguousarray(samples, dtype=np.float32)
 
 
+class WorkerOomError(RuntimeError):
+    """Исключение при аварийном завершении подпроцесса STT из-за нехватки RAM."""
+
+
+def resolve_next_smaller_model(current_model: str) -> str | None:
+    """Возвращает следующую более лёгкую модель Whisper для отката при нехватке RAM."""
+    normalized = current_model.strip().lower()
+    if normalized in WHISPER_OOM_FALLBACK_ORDER:
+        idx = WHISPER_OOM_FALLBACK_ORDER.index(normalized)
+        if idx + 1 < len(WHISPER_OOM_FALLBACK_ORDER):
+            return WHISPER_OOM_FALLBACK_ORDER[idx + 1]
+        return None
+    return "base" if normalized != "base" else "tiny"
+
+
 def load_whisper_model(config: BotConfig, emit_progress: bool = False) -> Any:
     """Загружает локальную модель faster-whisper (сначала из офлайн-кеша, затем по HTTPS)."""
     global _WHISPER_MODEL_CACHE
@@ -1630,6 +1658,7 @@ def load_whisper_model(config: BotConfig, emit_progress: bool = False) -> Any:
         "device": config.whisper_device,
         "compute_type": config.whisper_compute_type,
         "cpu_threads": config.whisper_cpu_threads,
+        "num_workers": WHISPER_NUM_WORKERS,
         "download_root": str(config.models_dir),
     }
 
@@ -1866,6 +1895,7 @@ def build_worker_env(config: BotConfig) -> dict[str, str]:
     env.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
     env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", HF_DOWNLOAD_TIMEOUT_ENV_DEFAULT)
     env.setdefault("HF_HUB_ETAG_TIMEOUT", HF_ETAG_TIMEOUT_ENV_DEFAULT)
+    env.setdefault("MALLOC_ARENA_MAX", GLIBC_MALLOC_ARENA_MAX)
     threads_str = str(max(1, config.whisper_cpu_threads))
     env["OMP_NUM_THREADS"] = threads_str
     env["OPENBLAS_NUM_THREADS"] = threads_str
@@ -1884,7 +1914,7 @@ def read_stderr_tail(stderr_path: Path) -> str:
     return ""
 
 
-async def transcribe_audio(
+async def run_stt_attempt(
     audio_path: Path,
     language: str,
     is_vertical: bool,
@@ -1894,12 +1924,17 @@ async def transcribe_audio(
     active_processes: dict[int, ActiveProcessEntry] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> tuple[list[SubtitleCue], str]:
-    """Запускает распознавание в изолированном подпроцессе с контролем зависаний и прогрессом."""
+    """Выполняет одну попытку распознавания в изолированном подпроцессе с watchdog."""
     work_dir = audio_path.parent
     request_path = work_dir / "stt_request.json"
     result_path = work_dir / "stt_result.json"
     cues_path = work_dir / "stt_cues.json"
     stderr_path = work_dir / "stt_worker.stderr.log"
+
+    # Удаляем артефакты предыдущей попытки (например, перед OOM-откатом на лёгкую модель)
+    for old_file in (result_path, cues_path):
+        with suppress(OSError):
+            old_file.unlink()
 
     request_payload = {
         "audio_path": str(audio_path.resolve()),
@@ -1989,6 +2024,7 @@ async def transcribe_audio(
                     await on_progress(
                         {
                             "stage": stage,
+                            "model": config.whisper_model,
                             "elapsed_sec": time.monotonic() - job_started_at,
                             "percent": last_percent,
                             "processed_sec": last_processed_sec,
@@ -2034,6 +2070,7 @@ async def transcribe_audio(
                     await on_progress(
                         {
                             "stage": stage,
+                            "model": config.whisper_model,
                             "elapsed_sec": now - job_started_at,
                             "percent": last_percent,
                             "processed_sec": last_processed_sec,
@@ -2054,9 +2091,8 @@ async def transcribe_audio(
         if stderr_tail:
             logger.error("STT stderr (код %s): %s", proc.returncode, stderr_tail)
         if proc.returncode in OOM_EXIT_CODES and not worker_error:
-            raise RuntimeError(
-                f"Процесс распознавания завершён системой (вероятно, не хватило RAM "
-                f"для модели «{config.whisper_model}» — попробуйте WHISPER_MODEL=base или tiny)."
+            raise WorkerOomError(
+                f"Не хватило оперативной памяти (RAM) для модели «{config.whisper_model}»"
             )
         detail = worker_error or stderr_tail or f"код возврата {proc.returncode}"
         raise RuntimeError(detail)
@@ -2065,6 +2101,73 @@ async def transcribe_audio(
     cues = deserialize_cues_json(Path(result_data["cues_path"]))
     detected_lang = str(result_data.get("detected_language") or language)
     return cues, detected_lang
+
+
+async def transcribe_audio(
+    audio_path: Path,
+    language: str,
+    is_vertical: bool,
+    config: BotConfig,
+    audio_duration_sec: float = 0.0,
+    user_id: int | None = None,
+    active_processes: dict[int, ActiveProcessEntry] | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> tuple[list[SubtitleCue], str]:
+    """Запускает распознавание с автоматическим откатом на более лёгкую модель при OOM."""
+    attempt_cfg = config
+    while True:
+        try:
+            return await run_stt_attempt(
+                audio_path=audio_path,
+                language=language,
+                is_vertical=is_vertical,
+                config=attempt_cfg,
+                audio_duration_sec=audio_duration_sec,
+                user_id=user_id,
+                active_processes=active_processes,
+                on_progress=on_progress,
+            )
+        except WorkerOomError:
+            next_model = resolve_next_smaller_model(attempt_cfg.whisper_model)
+            # Если уже на tiny с VAD — пробуем отключить ONNX VAD для минимального RAM (~120 МБ)
+            if next_model is None and attempt_cfg.whisper_vad_filter:
+                next_model = attempt_cfg.whisper_model
+                next_vad = False
+            elif next_model is not None:
+                next_vad = False if next_model == "tiny" else attempt_cfg.whisper_vad_filter
+            else:
+                raise RuntimeError(
+                    "Контейнеру не хватает оперативной памяти (RAM) даже для самой лёгкой "
+                    "модели «tiny» без VAD. Увеличьте лимит памяти контейнера хотя бы до 512 МБ–1 ГБ."
+                )
+
+            logger.warning(
+                "OOM на модели %s (vad=%s) — автоматический переход на %s (vad=%s, beam=%d, threads=1)",
+                attempt_cfg.whisper_model,
+                attempt_cfg.whisper_vad_filter,
+                next_model,
+                next_vad,
+                WHISPER_OOM_FALLBACK_BEAM_SIZE,
+            )
+            if on_progress is not None:
+                await on_progress(
+                    {
+                        "stage": "oom_fallback",
+                        "from_model": attempt_cfg.whisper_model,
+                        "model": next_model,
+                        "force_edit": True,
+                    }
+                )
+
+            attempt_cfg = BotConfig(
+                **{
+                    **attempt_cfg.__dict__,
+                    "whisper_model": next_model,
+                    "whisper_beam_size": WHISPER_OOM_FALLBACK_BEAM_SIZE,
+                    "whisper_cpu_threads": 1,
+                    "whisper_vad_filter": next_vad,
+                }
+            )
 
 
 # =============================================================================
@@ -3045,9 +3148,16 @@ def format_stt_progress_text(
     stage = str(payload.get("stage", "starting"))
     elapsed_sec = float(payload.get("elapsed_sec", 0.0))
     elapsed_txt = format_duration_human(elapsed_sec)
+    active_model = str(payload.get("model") or model_name)
     safe_lang = html.escape(lang_label)
-    safe_model = html.escape(model_name)
+    safe_model = html.escape(active_model)
 
+    if stage == "oom_fallback":
+        from_model = html.escape(str(payload.get("from_model") or model_name))
+        return (
+            f"⚠️ Не хватило оперативной памяти для модели «<code>{from_model}</code>».\n"
+            f"🔄 Автоматически переключаюсь на более лёгкую «<code>{safe_model}</code>»…"
+        )
     if stage == "downloading_model":
         return (
             f"📥 Скачиваю модель распознавания «<code>{safe_model}</code>» "
@@ -3538,7 +3648,8 @@ async def handle_language_callback(
     async def update_progress_message(payload: dict[str, Any]) -> None:
         nonlocal last_edit_at, last_rendered_text
         now = time.monotonic()
-        if (now - last_edit_at) < PROGRESS_EDIT_INTERVAL_SEC:
+        force_edit = bool(payload.get("force_edit", False))
+        if not force_edit and (now - last_edit_at) < PROGRESS_EDIT_INTERVAL_SEC:
             return
         new_text = format_stt_progress_text(lang_label, config.whisper_model, payload)
         if new_text == last_rendered_text:
