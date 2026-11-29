@@ -27,10 +27,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py ./
 
-RUN useradd --create-home --shell /bin/bash botuser \
-    && mkdir -p /app/data /app/tmp /app/models \
-    && chown -R botuser:botuser /app
-
-USER botuser
+RUN mkdir -p /app/data /app/tmp /app/models
 
 CMD ["python", "bot.py"]
