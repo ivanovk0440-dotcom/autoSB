@@ -149,8 +149,15 @@ ROTATION_RIGHT_ANGLES = (90, 270)
 DEFAULT_WHISPER_MODEL = "base"
 DEFAULT_WHISPER_DEVICE = "cpu"
 DEFAULT_WHISPER_COMPUTE_TYPE = "int8"
-DEFAULT_WHISPER_BEAM_SIZE = 2
+DEFAULT_WHISPER_BEAM_SIZE = 1
 DEFAULT_WHISPER_CPU_THREADS = 2
+WHISPER_BEST_OF = 1
+WHISPER_TEMPERATURES = (0.0, 0.4)
+WHISPER_REPETITION_PENALTY = 1.1
+WHISPER_NO_REPEAT_NGRAM_SIZE = 3
+WHISPER_HALLUCINATION_SILENCE_SEC = 2.0
+WHISPER_MAX_STAGNANT_SEGMENTS = 12
+WHISPER_PROGRESS_MIN_ADVANCE_SEC = 0.1
 WHISPER_NUM_WORKERS = 1
 WHISPER_OOM_FALLBACK_BEAM_SIZE = 1
 WHISPER_OOM_FALLBACK_ORDER = (
@@ -162,13 +169,17 @@ WHISPER_OOM_FALLBACK_ORDER = (
     "tiny",
 )
 GLIBC_MALLOC_ARENA_MAX = "2"
-DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC = 300
-DEFAULT_STT_STALL_TIMEOUT_SEC = 120
-DEFAULT_STT_MAX_TIMEOUT_SEC = 600
-STT_TIMEOUT_PER_AUDIO_SEC = 6
+DEFAULT_STT_MODEL_LOAD_TIMEOUT_SEC = 180
+DEFAULT_STT_STALL_TIMEOUT_SEC = 60
+DEFAULT_STT_MAX_TIMEOUT_SEC = 420
+STT_TIMEOUT_PER_AUDIO_SEC = 5
 QUEUE_WAIT_TIMEOUT_SEC = 300
 WATCHDOG_POLL_INTERVAL_SEC = 5
-PROGRESS_EDIT_INTERVAL_SEC = 4.0
+PROGRESS_EDIT_INTERVAL_SEC = 8.0
+TELEGRAM_EDIT_TIMEOUT_SEC = 10.0
+TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC = TELEGRAM_EDIT_TIMEOUT_SEC + 2.0
+TELEGRAM_RETRY_BUFFER_SEC = 1.0
+WORKER_STDOUT_LINE_LIMIT = 1024 * 1024
 PROCESS_KILL_GRACE_SEC = 3
 OOM_EXIT_CODES = (-9, 137)
 STT_WORKER_CLI_ARGC = 3
@@ -1633,6 +1644,10 @@ class WorkerOomError(RuntimeError):
     """Исключение при аварийном завершении подпроцесса STT из-за нехватки RAM."""
 
 
+class WorkerStallError(TimeoutError):
+    """Исключение при зависании распознавания без продвижения по аудиодорожке."""
+
+
 def resolve_next_smaller_model(current_model: str) -> str | None:
     """Возвращает следующую более лёгкую модель Whisper для отката при нехватке RAM."""
     normalized = current_model.strip().lower()
@@ -1791,6 +1806,7 @@ def run_whisper_inference(
     is_vertical: bool,
     config: BotConfig,
     emit_progress: bool = False,
+    word_timestamps: bool = True,
 ) -> tuple[list[SubtitleCue], str]:
     """Выполняет синхронное распознавание речи и публикует прогресс по сегментам."""
     audio_samples = load_pcm_audio(audio_path)
@@ -1804,28 +1820,53 @@ def run_whisper_inference(
     if emit_progress:
         emit_worker_event("stage", stage="transcribing", duration=round(total_duration_sec, 2))
 
-    # condition_on_previous_text=False защищает от бесконечных циклов повторов Whisper
-    segments_iter, info = model.transcribe(
-        audio_samples,
-        language=lang_param,
-        beam_size=config.whisper_beam_size,
-        word_timestamps=True,
-        vad_filter=config.whisper_vad_filter,
-        condition_on_previous_text=False,
-    )
+    # Ограничиваем best_of=1 и temperature=(0.0, 0.4), чтобы исключить 25-кратный
+    # перебор декодера на CPU на шумных участках, и защищаемся от циклов повторов.
+    transcribe_kwargs: dict[str, Any] = {
+        "language": lang_param,
+        "beam_size": config.whisper_beam_size,
+        "best_of": WHISPER_BEST_OF,
+        "temperature": WHISPER_TEMPERATURES,
+        "word_timestamps": word_timestamps,
+        "vad_filter": config.whisper_vad_filter,
+        "condition_on_previous_text": False,
+        "repetition_penalty": WHISPER_REPETITION_PENALTY,
+        "no_repeat_ngram_size": WHISPER_NO_REPEAT_NGRAM_SIZE,
+    }
+    if word_timestamps:
+        transcribe_kwargs["hallucination_silence_threshold"] = (
+            WHISPER_HALLUCINATION_SILENCE_SEC
+        )
+
+    segments_iter, info = model.transcribe(audio_samples, **transcribe_kwargs)
 
     all_words: list[WordTiming] = []
+    max_seen_end = 0.0
+    stagnant_segments = 0
+
     for segment in segments_iter:
+        seg_end = min(total_duration_sec, float(getattr(segment, "end", 0.0)))
+        if seg_end <= max_seen_end + WHISPER_PROGRESS_MIN_ADVANCE_SEC:
+            stagnant_segments += 1
+            if stagnant_segments >= WHISPER_MAX_STAGNANT_SEGMENTS:
+                logger.warning(
+                    "Обнаружен цикл нулевого продвижения Whisper около %.1f сек — завершаю декодирование",
+                    max_seen_end,
+                )
+                break
+        else:
+            max_seen_end = seg_end
+            stagnant_segments = 0
+
         all_words.extend(extract_segment_words(segment))
-        if emit_progress and total_duration_sec > 0:
-            processed_sec = min(total_duration_sec, float(getattr(segment, "end", 0.0)))
+        if emit_progress and total_duration_sec > 0 and stagnant_segments == 0:
             percent = min(
                 MAX_PROGRESS_PERCENT_RUNNING,
-                int((processed_sec / total_duration_sec) * PERCENT_MULTIPLIER),
+                int((max_seen_end / total_duration_sec) * PERCENT_MULTIPLIER),
             )
             emit_worker_event(
                 "progress",
-                processed_sec=round(processed_sec, 1),
+                processed_sec=round(max_seen_end, 1),
                 total_sec=round(total_duration_sec, 1),
                 percent=percent,
             )
@@ -1869,6 +1910,7 @@ def run_stt_worker_cli(request_path: Path) -> int:
             is_vertical=bool(req["is_vertical"]),
             config=worker_cfg,
             emit_progress=True,
+            word_timestamps=bool(req.get("word_timestamps", True)),
         )
         result_path = Path(req["result_path"])
         cues_path = Path(req["cues_path"])
@@ -1923,6 +1965,7 @@ async def run_stt_attempt(
     user_id: int | None = None,
     active_processes: dict[int, ActiveProcessEntry] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    word_timestamps: bool = True,
 ) -> tuple[list[SubtitleCue], str]:
     """Выполняет одну попытку распознавания в изолированном подпроцессе с watchdog."""
     work_dir = audio_path.parent
@@ -1931,7 +1974,7 @@ async def run_stt_attempt(
     cues_path = work_dir / "stt_cues.json"
     stderr_path = work_dir / "stt_worker.stderr.log"
 
-    # Удаляем артефакты предыдущей попытки (например, перед OOM-откатом на лёгкую модель)
+    # Удаляем артефакты предыдущей попытки (например, перед откатом на лёгкий/быстрый режим)
     for old_file in (result_path, cues_path):
         with suppress(OSError):
             old_file.unlink()
@@ -1949,6 +1992,7 @@ async def run_stt_attempt(
         "whisper_beam_size": config.whisper_beam_size,
         "whisper_cpu_threads": config.whisper_cpu_threads,
         "whisper_vad_filter": config.whisper_vad_filter,
+        "word_timestamps": word_timestamps,
     }
     request_path.write_text(
         json.dumps(request_payload, ensure_ascii=False), encoding="utf-8"
@@ -1960,6 +2004,15 @@ async def run_stt_attempt(
         + config.stt_model_load_timeout_sec,
     )
 
+    async def notify_progress(payload: dict[str, Any]) -> None:
+        if on_progress is None:
+            return
+        # Ограничиваем время обновления UI, чтобы Telegram API никогда не стопорил watchdog
+        with suppress(Exception):
+            await asyncio.wait_for(
+                on_progress(payload), timeout=TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC
+            )
+
     stderr_handle = stderr_path.open("wb")
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1970,6 +2023,7 @@ async def run_stt_attempt(
             stdout=asyncio.subprocess.PIPE,
             stderr=stderr_handle,
             env=build_worker_env(config),
+            limit=WORKER_STDOUT_LINE_LIMIT,
         )
     except Exception:
         stderr_handle.close()
@@ -2010,9 +2064,10 @@ async def run_stt_attempt(
                     )
             elif (now - last_progress_at) > config.stt_stall_timeout_sec:
                 await terminate_process(proc)
-                raise TimeoutError(
-                    f"Распознавание речи зависло (нет прогресса более "
-                    f"{config.stt_stall_timeout_sec} сек) и было принудительно остановлено."
+                raise WorkerStallError(
+                    f"Распознавание речи зависло на {last_processed_sec:.0f} сек "
+                    f"(нет продвижения более {config.stt_stall_timeout_sec} сек) "
+                    "и было принудительно остановлено."
                 )
 
             try:
@@ -2020,17 +2075,16 @@ async def run_stt_attempt(
                     proc.stdout.readline(), timeout=WATCHDOG_POLL_INTERVAL_SEC
                 )
             except asyncio.TimeoutError:
-                if on_progress is not None:
-                    await on_progress(
-                        {
-                            "stage": stage,
-                            "model": config.whisper_model,
-                            "elapsed_sec": time.monotonic() - job_started_at,
-                            "percent": last_percent,
-                            "processed_sec": last_processed_sec,
-                            "total_sec": total_sec,
-                        }
-                    )
+                await notify_progress(
+                    {
+                        "stage": stage,
+                        "model": config.whisper_model,
+                        "elapsed_sec": time.monotonic() - job_started_at,
+                        "percent": last_percent,
+                        "processed_sec": last_processed_sec,
+                        "total_sec": total_sec,
+                    }
+                )
                 continue
 
             if not raw_line:
@@ -2052,22 +2106,26 @@ async def run_stt_attempt(
                     if evt.get("duration"):
                         total_sec = float(evt["duration"])
                     logger.info(
-                        "STT этап=%s | user=%s | model=%s",
+                        "STT этап=%s | user=%s | model=%s | word_ts=%s",
                         stage,
                         user_id,
                         config.whisper_model,
+                        word_timestamps,
                     )
                 elif evt_type == "progress":
-                    last_progress_at = now
-                    last_percent = int(evt.get("percent", last_percent))
-                    last_processed_sec = float(evt.get("processed_sec", last_processed_sec))
+                    new_processed = float(evt.get("processed_sec", last_processed_sec))
+                    # Сбрасываем таймер зависания только при реальном продвижении по аудио
+                    if new_processed > last_processed_sec + WHISPER_PROGRESS_MIN_ADVANCE_SEC:
+                        last_progress_at = now
+                        last_processed_sec = new_processed
+                        last_percent = int(evt.get("percent", last_percent))
                     if evt.get("total_sec"):
                         total_sec = float(evt["total_sec"])
                 elif evt_type == "error":
                     worker_error = str(evt.get("message", "Неизвестная ошибка STT"))
 
-                if on_progress is not None and evt_type in ("stage", "progress"):
-                    await on_progress(
+                if evt_type in ("stage", "progress"):
+                    await notify_progress(
                         {
                             "stage": stage,
                             "model": config.whisper_model,
@@ -2113,8 +2171,9 @@ async def transcribe_audio(
     active_processes: dict[int, ActiveProcessEntry] | None = None,
     on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> tuple[list[SubtitleCue], str]:
-    """Запускает распознавание с автоматическим откатом на более лёгкую модель при OOM."""
+    """Запускает распознавание с автооткатом при OOM и автоперезапуском при зависании."""
     attempt_cfg = config
+    use_word_timestamps = True
     while True:
         try:
             return await run_stt_attempt(
@@ -2126,6 +2185,35 @@ async def transcribe_audio(
                 user_id=user_id,
                 active_processes=active_processes,
                 on_progress=on_progress,
+                word_timestamps=use_word_timestamps,
+            )
+        except WorkerStallError:
+            # При зависании DTW/VAD один раз автоматически перезапускаем в быстром режиме
+            if not use_word_timestamps:
+                raise
+            logger.warning(
+                "STT завис в режиме word_timestamps=True (%s) — перезапуск в ускоренном режиме",
+                attempt_cfg.whisper_model,
+            )
+            use_word_timestamps = False
+            if on_progress is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        on_progress(
+                            {
+                                "stage": "stall_fallback",
+                                "model": attempt_cfg.whisper_model,
+                                "force_edit": True,
+                            }
+                        ),
+                        timeout=TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC,
+                    )
+            attempt_cfg = BotConfig(
+                **{
+                    **attempt_cfg.__dict__,
+                    "whisper_beam_size": WHISPER_OOM_FALLBACK_BEAM_SIZE,
+                    "whisper_vad_filter": False,
+                }
             )
         except WorkerOomError:
             next_model = resolve_next_smaller_model(attempt_cfg.whisper_model)
@@ -2150,14 +2238,18 @@ async def transcribe_audio(
                 WHISPER_OOM_FALLBACK_BEAM_SIZE,
             )
             if on_progress is not None:
-                await on_progress(
-                    {
-                        "stage": "oom_fallback",
-                        "from_model": attempt_cfg.whisper_model,
-                        "model": next_model,
-                        "force_edit": True,
-                    }
-                )
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        on_progress(
+                            {
+                                "stage": "oom_fallback",
+                                "from_model": attempt_cfg.whisper_model,
+                                "model": next_model,
+                                "force_edit": True,
+                            }
+                        ),
+                        timeout=TELEGRAM_PROGRESS_CALLBACK_TIMEOUT_SEC,
+                    )
 
             attempt_cfg = BotConfig(
                 **{
@@ -3158,6 +3250,11 @@ def format_stt_progress_text(
             f"⚠️ Не хватило оперативной памяти для модели «<code>{from_model}</code>».\n"
             f"🔄 Автоматически переключаюсь на более лёгкую «<code>{safe_model}</code>»…"
         )
+    if stage == "stall_fallback":
+        return (
+            f"⚠️ Распознавание затянулось на сложном фрагменте.\n"
+            f"⚡ Перезапускаю модель «<code>{safe_model}</code>» в ускоренном режиме…"
+        )
     if stage == "downloading_model":
         return (
             f"📥 Скачиваю модель распознавания «<code>{safe_model}</code>» "
@@ -3187,6 +3284,50 @@ def format_stt_progress_text(
         f"⚙️ Запускаю движок распознавания ({safe_lang})…\n"
         f"⏱ Прошло: <b>{elapsed_txt}</b>"
     )
+
+
+async def deliver_status_message(
+    message: Message,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    fallback_send: bool = False,
+) -> tuple[bool, float]:
+    """Безопасно обновляет статусное сообщение с таймаутом и резервной отправкой."""
+    try:
+        await asyncio.wait_for(
+            message.edit_text(text, reply_markup=reply_markup),
+            timeout=TELEGRAM_EDIT_TIMEOUT_SEC,
+        )
+        return True, 0.0
+    except Exception as exc:
+        retry_after = getattr(exc, "retry_after", None)
+        if retry_after is not None:
+            backoff = float(retry_after) + TELEGRAM_RETRY_BUFFER_SEC
+            logger.warning(
+                "Telegram flood-limit при обновлении статуса: ждём %.1f сек", backoff
+            )
+            if fallback_send:
+                await asyncio.sleep(min(backoff, TELEGRAM_EDIT_TIMEOUT_SEC))
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        message.answer(text, reply_markup=reply_markup),
+                        timeout=TELEGRAM_EDIT_TIMEOUT_SEC,
+                    )
+                    return True, backoff
+            return False, backoff
+
+        if "message is not modified" in str(exc).lower():
+            return True, 0.0
+
+        logger.warning("Не удалось отредактировать статусное сообщение: %s", exc)
+        if fallback_send:
+            with suppress(Exception):
+                await asyncio.wait_for(
+                    message.answer(text, reply_markup=reply_markup),
+                    timeout=TELEGRAM_EDIT_TIMEOUT_SEC,
+                )
+                return True, 0.0
+        return False, 0.0
 
 
 async def reset_user_session(
@@ -3642,24 +3783,27 @@ async def handle_language_callback(
     started_at = time.monotonic()
     audio_path = session_dir / "audio.wav"
     is_vertical = int(data.get("video_height", 0)) > int(data.get("video_width", 0))
-    last_edit_at = 0.0
+    next_allowed_edit_at = 0.0
     last_rendered_text = ""
 
     async def update_progress_message(payload: dict[str, Any]) -> None:
-        nonlocal last_edit_at, last_rendered_text
+        nonlocal next_allowed_edit_at, last_rendered_text
         now = time.monotonic()
         force_edit = bool(payload.get("force_edit", False))
-        if not force_edit and (now - last_edit_at) < PROGRESS_EDIT_INTERVAL_SEC:
+        if not force_edit and now < next_allowed_edit_at:
             return
         new_text = format_stt_progress_text(lang_label, config.whisper_model, payload)
         if new_text == last_rendered_text:
             return
-        last_edit_at = now
-        last_rendered_text = new_text
-        with suppress(Exception):
-            await callback.message.edit_text(
-                new_text, reply_markup=build_processing_keyboard()
-            )
+        delivered, backoff = await deliver_status_message(
+            callback.message,
+            new_text,
+            reply_markup=build_processing_keyboard(),
+            fallback_send=False,
+        )
+        if delivered:
+            last_rendered_text = new_text
+        next_allowed_edit_at = time.monotonic() + max(PROGRESS_EDIT_INTERVAL_SEC, backoff)
 
     acquired = False
     try:
@@ -3700,19 +3844,23 @@ async def handle_language_callback(
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        with suppress(Exception):
-            await callback.message.edit_text(f"⏱ {html.escape(str(exc))}")
+        await deliver_status_message(
+            callback.message,
+            f"⏱ {html.escape(str(exc))}",
+            fallback_send=True,
+        )
         return
     except Exception as exc:
         logger.exception("Ошибка распознавания речи для job_id=%s", job_id)
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        with suppress(Exception):
-            await callback.message.edit_text(
-                "❌ Ошибка при распознавании речи: "
-                f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
-            )
+        await deliver_status_message(
+            callback.message,
+            "❌ Ошибка при распознавании речи: "
+            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}",
+            fallback_send=True,
+        )
         return
     finally:
         if acquired:
@@ -3724,9 +3872,11 @@ async def handle_language_callback(
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        await callback.message.edit_text(
+        await deliver_status_message(
+            callback.message,
             "⚠️ Речь в видео не обнаружена. Попробуйте выбрать язык вручную или "
-            "проверить громкость голоса на записи."
+            "проверить громкость голоса на записи.",
+            fallback_send=True,
         )
         return
 
@@ -3752,9 +3902,11 @@ async def handle_language_callback(
         srt_edited=False,
     )
 
-    await callback.message.edit_text(
+    await deliver_status_message(
+        callback.message,
         f"✅ Речь распознана за <b>{stt_elapsed:.1f} сек</b> "
-        f"(язык: <code>{html.escape(detected_lang)}</code>, реплик: <b>{len(cues)}</b>)."
+        f"(язык: <code>{html.escape(detected_lang)}</code>, реплик: <b>{len(cues)}</b>).",
+        fallback_send=False,
     )
 
     await callback.message.answer_document(
@@ -4019,11 +4171,12 @@ async def handle_position_callback(
         if job_id:
             await mark_job_failed(config.db_path, job_id)
         await reset_user_session(state, config)
-        with suppress(Exception):
-            await callback.message.edit_text(
-                "❌ Ошибка при вшивании субтитров: "
-                f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}"
-            )
+        await deliver_status_message(
+            callback.message,
+            "❌ Ошибка при вшивании субтитров: "
+            f"{html.escape(str(exc)[:USER_ERROR_PREVIEW_CHARS])}",
+            fallback_send=True,
+        )
         return
     finally:
         if acquired:
